@@ -1,0 +1,49 @@
+# Antigravity Sync Tool（Antigravity 对话记录中转工具）
+
+一个轻量级、单文件、免安装的 Windows 桌面小工具，用于通过 **OneDrive、U 盘、移动硬盘或任意文件夹** 在多台电脑之间安全中转同步 **Google Antigravity** 的本地对话记录，并支持**导入前自动备份与一键回退**。
+
+A lightweight, single-file, zero-dependency Windows WPF utility for syncing local **Google Antigravity** conversation history across PCs via OneDrive, USB drives, or any folder—with automatic pre-import snapshots and one-click rollback.
+
+---
+
+## 核心特性 / Features
+
+- **自动识别本机目录**：固定检测 `%USERPROFILE%\.gemini\antigravity`，实时显示对话文件数、Brain 产物目录数与索引数据库状态。
+- **客户端进程防冲突检测**：实时监控 Antigravity 客户端是否正在运行，防止读写冲突或数据库损坏。
+- **任意中转站支持**：首次使用自由浏览选择中转目录（OneDrive、U 盘、移动硬盘、NAS 等），之后按本机自动记住路径。
+- **增量导出 / 导入**：
+  - **导出到中转站**：增量比对修改时间与文件大小，跳过未变化文件，速度快、不产生重复副本。
+  - **从中转站导入本机**：支持 **增量合并（推荐）** 与 **完全覆盖** 两种模式，可选同步对话列表索引 `conversation_summaries.db`。
+- **备份点管理与一键回退**：每次导入或回退前都会自动创建本地快照（存储在 `%LOCALAPPDATA%\AntigravitySyncTool\backups`），导入后如有异常可随时一键退回。
+- **单文件绿色版**：仅约 150 KB，基于 Windows 内置 .NET Framework 4.x WPF 编译，无需安装任何运行库，A/B 电脑直接拷贝单个 `.exe` 即可运行。
+
+---
+
+## 快速使用 / Quick Start
+
+1. 前往右侧 **[Releases](https://github.com/RenYu0077/Antigravity-sync-tool/releases)** 页面下载最新的 `AntigravitySyncTool.exe`。
+2. **完全关闭 Antigravity 客户端**（确认工具右上角状态变为绿色“客户端已关闭”）。
+3. 首次运行点击 **【浏览...】** 选择你的中转目录（如 OneDrive 中的某个文件夹或 U 盘目录）。
+4. 在电脑 A 点击 **【导出到中转站】**；等 OneDrive 同步完成（或插上 U 盘）后，在电脑 B 点击 **【从中转站导入本机】**。
+5. 若导入后打开 Antigravity 发现异常，关闭客户端后切到 **【备份回退与日志】** 标签页，选中导入前的备份点点击 **【一键回退到此备份点】** 即可恢复。
+
+---
+
+## 从源码编译 / Build from Source
+
+无需安装 Visual Studio 或 .NET SDK，在任意 Windows 10 / 11 电脑上直接双击运行 [`build.bat`](build.bat) 即可编译生成单文件 `AntigravitySyncTool.exe`：
+
+```bat
+build.bat
+```
+
+项目文件说明：
+- `Program.cs`：完整 C# / WPF 源代码
+- `app.ico`：多分辨率应用图标
+- `build.bat`：一键编译脚本（调用系统自带 `.NET Framework 4.0 csc.exe`）
+
+---
+
+## 开源协议 / License
+
+本项目基于 [MIT License](LICENSE) 开源。

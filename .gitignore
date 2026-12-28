@@ -1,0 +1,9 @@
+# Compiled binaries (publish via GitHub Releases instead)
+*.exe
+*.pdb
+*.dll
+
+# Local backups & logs
+backups/
+*.log
+*.ini
