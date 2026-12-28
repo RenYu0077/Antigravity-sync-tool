@@ -1,0 +1,44 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release version tag (e.g. v1.1.0)'
+        required: true
+        default: 'v1.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Compile AntigravitySyncTool.exe
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $exe = "AntigravitySyncTool_$tag.exe"
+          $fw = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
+          & "$fw\csc.exe" /nologo /target:winexe /optimize+ /codepage:65001 `
+            /win32icon:app.ico /out:$exe `
+            /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Xaml.dll /r:System.Windows.Forms.dll `
+            /r:"$fw\WPF\WindowsBase.dll" /r:"$fw\WPF\PresentationCore.dll" /r:"$fw\WPF\PresentationFramework.dll" `
+            Program.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          echo "TAG=$tag" >> $env:GITHUB_ENV
+          echo "EXE=$exe" >> $env:GITHUB_ENV
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create $env:TAG $env:EXE --title "$env:TAG" --generate-notes
