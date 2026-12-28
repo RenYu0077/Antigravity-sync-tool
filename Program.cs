@@ -2,13 +2,16 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Controls.Primitives;
+using System.Windows.Interop;
 using System.Windows.Markup;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Shapes;
 using System.Windows.Threading;
 
 namespace AntigravitySyncTool
@@ -29,6 +32,67 @@ namespace AntigravitySyncTool
         }
     }
 
+    internal static class NativeGlass
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MARGINS
+        {
+            public int cxLeftWidth;
+            public int cxRightWidth;
+            public int cyTopHeight;
+            public int cyBottomHeight;
+        }
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmExtendFrameIntoClientArea(IntPtr hWnd, ref MARGINS pMarInset);
+
+        public static void TryEnableWin11Backdrop(Window win, Border rootSurface)
+        {
+            try
+            {
+                IntPtr hwnd = new WindowInteropHelper(win).Handle;
+                if (hwnd == IntPtr.Zero) return;
+
+                // Ensure light titlebar & rounded corners on Win11
+                int darkMode = 0;
+                DwmSetWindowAttribute(hwnd, 20, ref darkMode, sizeof(int));
+                int cornerPref = 2; // DWMWCP_ROUND
+                DwmSetWindowAttribute(hwnd, 33, ref cornerPref, sizeof(int));
+
+                // DWMWA_SYSTEMBACKDROP_TYPE = 38; 3 = Acrylic (TransientWindow), 2 = Mica
+                int backdropType = 3;
+                int hr = DwmSetWindowAttribute(hwnd, 38, ref backdropType, sizeof(int));
+                if (hr != 0)
+                {
+                    backdropType = 2;
+                    hr = DwmSetWindowAttribute(hwnd, 38, ref backdropType, sizeof(int));
+                }
+
+                if (hr == 0)
+                {
+                    HwndSource src = HwndSource.FromHwnd(hwnd);
+                    if (src != null && src.CompositionTarget != null)
+                    {
+                        src.CompositionTarget.BackgroundColor = Colors.Transparent;
+                    }
+                    win.Background = Brushes.Transparent;
+                    MARGINS m = new MARGINS { cxLeftWidth = -1, cxRightWidth = -1, cyTopHeight = -1, cyBottomHeight = -1 };
+                    DwmExtendFrameIntoClientArea(hwnd, ref m);
+
+                    // Soft translucent crystal tint over real Win11 Acrylic/Mica
+                    if (rootSurface != null)
+                    {
+                        rootSurface.Background = new SolidColorBrush(Color.FromArgb(165, 241, 246, 252));
+                    }
+                }
+            }
+            catch { }
+        }
+    }
+
     public class AppController
     {
         private readonly Window _win;
@@ -44,12 +108,18 @@ namespace AntigravitySyncTool
         };
 
         // Header & Tabs
+        private readonly Border _rootSurface;
         private readonly Border _bdProcPill;
+        private readonly Ellipse _dotProcPulse;
+        private readonly Ellipse _dotProcSolid;
         private readonly TextBlock _txtProcStatus;
+
         private readonly RadioButton _tabBtnSync;
         private readonly RadioButton _tabBtnBackup;
-        private readonly UIElement _panelSync;
-        private readonly UIElement _panelBackup;
+        private readonly Border _tabSlider;
+        private readonly TranslateTransform _tabSliderTransform;
+        private readonly Grid _panelSync;
+        private readonly Grid _panelBackup;
 
         // Tab 1 controls
         private readonly TextBlock _txtLocalPath;
@@ -88,25 +158,32 @@ namespace AntigravitySyncTool
 
         private readonly DispatcherTimer _statusTimer;
         private bool _isBusy = false;
+        private int _currentTab = 0;
 
         public AppController(Window win)
         {
             _win = win;
-            _localAgyDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", "antigravity");
-            _toolDataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AntigravitySyncTool");
-            _configPath = Path.Combine(_toolDataDir, "config.ini");
-            _backupsDir = Path.Combine(_toolDataDir, "backups");
+            _localAgyDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", "antigravity");
+            _toolDataDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AntigravitySyncTool");
+            _configPath = System.IO.Path.Combine(_toolDataDir, "config.ini");
+            _backupsDir = System.IO.Path.Combine(_toolDataDir, "backups");
 
             EnsureDir(_toolDataDir);
             EnsureDir(_backupsDir);
 
             // Bind Header & Tabs
+            _rootSurface = (Border)_win.FindName("RootSurface");
             _bdProcPill = (Border)_win.FindName("BdProcPill");
+            _dotProcPulse = (Ellipse)_win.FindName("DotProcPulse");
+            _dotProcSolid = (Ellipse)_win.FindName("DotProcSolid");
             _txtProcStatus = (TextBlock)_win.FindName("TxtProcStatus");
+
             _tabBtnSync = (RadioButton)_win.FindName("TabBtnSync");
             _tabBtnBackup = (RadioButton)_win.FindName("TabBtnBackup");
-            _panelSync = (UIElement)_win.FindName("PanelSync");
-            _panelBackup = (UIElement)_win.FindName("PanelBackup");
+            _tabSlider = (Border)_win.FindName("TabSlider");
+            _tabSliderTransform = (TranslateTransform)_win.FindName("TabSliderTransform");
+            _panelSync = (Grid)_win.FindName("PanelSync");
+            _panelBackup = (Grid)_win.FindName("PanelBackup");
 
             // Bind Tab 1
             _txtLocalPath = (TextBlock)_win.FindName("TxtLocalPath");
@@ -144,6 +221,10 @@ namespace AntigravitySyncTool
             _btnClearLog = (Button)_win.FindName("BtnClearLog");
 
             _txtLocalPath.Text = _localAgyDir;
+
+            _win.SourceInitialized += delegate { NativeGlass.TryEnableWin11Backdrop(_win, _rootSurface); };
+            _win.Loaded += delegate { UpdateTabSlider(false); StartAmbientAnimations(); };
+            _win.SizeChanged += delegate { UpdateTabSlider(false); };
 
             // Tab switching
             _tabBtnSync.Checked += delegate { SwitchTab(0); };
@@ -189,14 +270,117 @@ namespace AntigravitySyncTool
             }
         }
 
+        private void StartAmbientAnimations()
+        {
+            // Breathing pulse on status dot
+            DoubleAnimation pulseOpacity = new DoubleAnimation(0.85, 0.15, TimeSpan.FromSeconds(1.2));
+            pulseOpacity.AutoReverse = true;
+            pulseOpacity.RepeatBehavior = RepeatBehavior.Forever;
+            _dotProcPulse.BeginAnimation(UIElement.OpacityProperty, pulseOpacity);
+
+            ScaleTransform st = _dotProcPulse.RenderTransform as ScaleTransform;
+            if (st != null)
+            {
+                DoubleAnimation pulseScale = new DoubleAnimation(1.0, 1.85, TimeSpan.FromSeconds(1.2));
+                pulseScale.AutoReverse = true;
+                pulseScale.RepeatBehavior = RepeatBehavior.Forever;
+                pulseScale.EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut };
+                st.BeginAnimation(ScaleTransform.ScaleXProperty, pulseScale);
+                st.BeginAnimation(ScaleTransform.ScaleYProperty, pulseScale);
+            }
+
+            // Gentle drift on background crystal orbs
+            TranslateTransform orb1 = _win.FindName("Orb1Transform") as TranslateTransform;
+            if (orb1 != null)
+            {
+                DoubleAnimation a1 = new DoubleAnimation(0, 26, TimeSpan.FromSeconds(9));
+                a1.AutoReverse = true;
+                a1.RepeatBehavior = RepeatBehavior.Forever;
+                a1.EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut };
+                orb1.BeginAnimation(TranslateTransform.XProperty, a1);
+
+                DoubleAnimation a2 = new DoubleAnimation(0, -18, TimeSpan.FromSeconds(11));
+                a2.AutoReverse = true;
+                a2.RepeatBehavior = RepeatBehavior.Forever;
+                a2.EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut };
+                orb1.BeginAnimation(TranslateTransform.YProperty, a2);
+            }
+
+            TranslateTransform orb2 = _win.FindName("Orb2Transform") as TranslateTransform;
+            if (orb2 != null)
+            {
+                DoubleAnimation b1 = new DoubleAnimation(0, -24, TimeSpan.FromSeconds(10));
+                b1.AutoReverse = true;
+                b1.RepeatBehavior = RepeatBehavior.Forever;
+                b1.EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut };
+                orb2.BeginAnimation(TranslateTransform.XProperty, b1);
+
+                DoubleAnimation b2 = new DoubleAnimation(0, 20, TimeSpan.FromSeconds(12));
+                b2.AutoReverse = true;
+                b2.RepeatBehavior = RepeatBehavior.Forever;
+                b2.EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut };
+                orb2.BeginAnimation(TranslateTransform.YProperty, b2);
+            }
+        }
+
         private void SwitchTab(int index)
         {
             if (_panelSync == null || _panelBackup == null) return;
-            _panelSync.Visibility = (index == 0) ? Visibility.Visible : Visibility.Collapsed;
-            _panelBackup.Visibility = (index == 1) ? Visibility.Visible : Visibility.Collapsed;
-            if (index == 1)
+            _currentTab = index;
+            Grid target = (index == 0) ? _panelSync : _panelBackup;
+            Grid other = (index == 0) ? _panelBackup : _panelSync;
+
+            other.Visibility = Visibility.Collapsed;
+            target.Visibility = Visibility.Visible;
+
+            // Smooth fade + gentle lift entrance
+            target.Opacity = 0;
+            TranslateTransform tt = target.RenderTransform as TranslateTransform;
+            if (tt == null)
             {
-                _txtFullLog.ScrollToEnd();
+                tt = new TranslateTransform(0, 8);
+                target.RenderTransform = tt;
+            }
+            else
+            {
+                tt.Y = 8;
+            }
+
+            CubicEase ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+            DoubleAnimation fadeIn = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(220)) { EasingFunction = ease };
+            DoubleAnimation slideUp = new DoubleAnimation(8, 0, TimeSpan.FromMilliseconds(240)) { EasingFunction = ease };
+            target.BeginAnimation(UIElement.OpacityProperty, fadeIn);
+            tt.BeginAnimation(TranslateTransform.YProperty, slideUp);
+
+            UpdateTabSlider(true);
+            if (index == 1) _txtFullLog.ScrollToEnd();
+        }
+
+        private void UpdateTabSlider(bool animate)
+        {
+            if (_tabSlider == null || _tabBtnSync == null || _tabBtnBackup == null) return;
+            _tabBtnSync.UpdateLayout();
+            _tabBtnBackup.UpdateLayout();
+
+            RadioButton activeBtn = (_currentTab == 0) ? _tabBtnSync : _tabBtnBackup;
+            double targetW = activeBtn.ActualWidth;
+            double targetX = (_currentTab == 0) ? 0 : (_tabBtnSync.ActualWidth + 4);
+            if (targetW <= 0) return;
+
+            if (!animate)
+            {
+                _tabSlider.BeginAnimation(FrameworkElement.WidthProperty, null);
+                _tabSliderTransform.BeginAnimation(TranslateTransform.XProperty, null);
+                _tabSlider.Width = targetW;
+                _tabSliderTransform.X = targetX;
+            }
+            else
+            {
+                CubicEase ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+                DoubleAnimation animW = new DoubleAnimation(targetW, TimeSpan.FromMilliseconds(240)) { EasingFunction = ease };
+                DoubleAnimation animX = new DoubleAnimation(targetX, TimeSpan.FromMilliseconds(240)) { EasingFunction = ease };
+                _tabSlider.BeginAnimation(FrameworkElement.WidthProperty, animW);
+                _tabSliderTransform.BeginAnimation(TranslateTransform.XProperty, animX);
             }
         }
 
@@ -270,17 +454,21 @@ namespace AntigravitySyncTool
             bool running = IsAntigravityRunning(out names);
             if (running)
             {
-                _txtProcStatus.Text = "● 客户端运行中 (" + string.Join(", ", names.ToArray()) + ")";
+                _txtProcStatus.Text = "客户端运行中 (" + string.Join(", ", names.ToArray()) + ")";
                 _txtProcStatus.Foreground = BrushFromHex("#B91C1C");
-                _bdProcPill.Background = BrushFromHex("#FEF2F2");
+                _bdProcPill.Background = BrushFromHex("#E6FEF2F2");
                 _bdProcPill.BorderBrush = BrushFromHex("#FECACA");
+                _dotProcPulse.Fill = BrushFromHex("#F87171");
+                _dotProcSolid.Fill = BrushFromHex("#DC2626");
             }
             else
             {
-                _txtProcStatus.Text = "● 客户端已关闭 · 可安全操作";
+                _txtProcStatus.Text = "客户端已关闭 · 可安全操作";
                 _txtProcStatus.Foreground = BrushFromHex("#047857");
-                _bdProcPill.Background = BrushFromHex("#ECFDF5");
+                _bdProcPill.Background = BrushFromHex("#E6ECFDF5");
                 _bdProcPill.BorderBrush = BrushFromHex("#A7F3D0");
+                _dotProcPulse.Fill = BrushFromHex("#34D399");
+                _dotProcSolid.Fill = BrushFromHex("#059669");
             }
         }
 
@@ -295,8 +483,8 @@ namespace AntigravitySyncTool
                 return;
             }
             int convCount = CountConversations(_localAgyDir);
-            int brainCount = CountDirectories(Path.Combine(_localAgyDir, "brain"));
-            bool hasDb = File.Exists(Path.Combine(_localAgyDir, "conversation_summaries.db"));
+            int brainCount = CountDirectories(System.IO.Path.Combine(_localAgyDir, "brain"));
+            bool hasDb = File.Exists(System.IO.Path.Combine(_localAgyDir, "conversation_summaries.db"));
             _txtStatConv.Text = string.Format("对话文件：{0} 个", convCount);
             _txtStatBrain.Text = string.Format("Brain 目录：{0} 个", brainCount);
             _txtStatDb.Text = string.Format("索引 DB：{0}", hasDb ? "存在" : "无");
@@ -315,7 +503,7 @@ namespace AntigravitySyncTool
                 _txtRelayMeta.Text = "目录当前不可访问或尚未创建：" + relay;
                 return;
             }
-            string metaFile = Path.Combine(relay, "sync_meta.txt");
+            string metaFile = System.IO.Path.Combine(relay, "sync_meta.txt");
             if (File.Exists(metaFile))
             {
                 try
@@ -345,16 +533,16 @@ namespace AntigravitySyncTool
             List<BackupItem> list = new List<BackupItem>();
             foreach (string dir in Directory.GetDirectories(_backupsDir))
             {
-                string name = Path.GetFileName(dir);
+                string name = System.IO.Path.GetFileName(dir);
                 BackupItem item = new BackupItem();
                 item.FolderPath = dir;
                 item.FolderName = name;
                 item.DisplayTime = name;
                 item.Reason = "自动备份";
                 item.ConvCount = CountConversations(dir).ToString();
-                item.HasDb = File.Exists(Path.Combine(dir, "conversation_summaries.db"));
+                item.HasDb = File.Exists(System.IO.Path.Combine(dir, "conversation_summaries.db"));
 
-                string meta = Path.Combine(dir, "backup_meta.txt");
+                string meta = System.IO.Path.Combine(dir, "backup_meta.txt");
                 if (File.Exists(meta))
                 {
                     try
@@ -386,6 +574,7 @@ namespace AntigravitySyncTool
                 _txtNoBackups.Visibility = Visibility.Visible;
             }
             _tabBtnBackup.Content = string.Format("备份回退与日志 ({0})", _lstBackups.Items.Count);
+            InvokeUI(delegate { UpdateTabSlider(false); });
         }
 
         private void OnOpenLocal(object sender, RoutedEventArgs e)
@@ -496,7 +685,7 @@ namespace AntigravitySyncTool
                 bool hasAny = false;
                 foreach (string sub in _syncSubDirs)
                 {
-                    if (Directory.Exists(Path.Combine(relay, sub))) { hasAny = true; break; }
+                    if (Directory.Exists(System.IO.Path.Combine(relay, sub))) { hasAny = true; break; }
                 }
                 if (!hasAny)
                 {
@@ -530,8 +719,8 @@ namespace AntigravitySyncTool
                     int skipped = 0;
                     foreach (string sub in _syncSubDirs)
                     {
-                        string src = Path.Combine(_localAgyDir, sub);
-                        string dst = Path.Combine(relay, sub);
+                        string src = System.IO.Path.Combine(_localAgyDir, sub);
+                        string dst = System.IO.Path.Combine(relay, sub);
                         if (!Directory.Exists(src)) continue;
                         CopyDirectoryRecursive(src, dst, false, ref copied, ref skipped);
                     }
@@ -543,7 +732,7 @@ namespace AntigravitySyncTool
                     int convCount = CountConversations(relay);
                     string meta = string.Format("ExportTime={0}\r\nMachine={1}\r\nConvCount={2}\r\n",
                         DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), Environment.MachineName, convCount);
-                    File.WriteAllText(Path.Combine(relay, "sync_meta.txt"), meta, Encoding.UTF8);
+                    File.WriteAllText(System.IO.Path.Combine(relay, "sync_meta.txt"), meta, Encoding.UTF8);
 
                     Log(string.Format("导出完成！复制/更新 {0} 个文件，跳过未变化 {1} 个文件。", copied, skipped));
                     InvokeUI(delegate {
@@ -587,7 +776,7 @@ namespace AntigravitySyncTool
                 {
                     Log("====== 开始从中转站导入本机 ======");
                     string backupPath = CreateBackupSnapshot("before_import", "导入前自动备份");
-                    Log("已创建导入前备份点：" + Path.GetFileName(backupPath));
+                    Log("已创建导入前备份点：" + System.IO.Path.GetFileName(backupPath));
 
                     EnsureDir(_localAgyDir);
                     int copied = 0;
@@ -595,8 +784,8 @@ namespace AntigravitySyncTool
 
                     foreach (string sub in _syncSubDirs)
                     {
-                        string src = Path.Combine(relay, sub);
-                        string dst = Path.Combine(_localAgyDir, sub);
+                        string src = System.IO.Path.Combine(relay, sub);
+                        string dst = System.IO.Path.Combine(_localAgyDir, sub);
                         if (!Directory.Exists(src)) continue;
                         if (overwrite && Directory.Exists(dst))
                         {
@@ -646,10 +835,10 @@ namespace AntigravitySyncTool
                 {
                     Log("正在手动创建本机备份点...");
                     string backupPath = CreateBackupSnapshot("manual", "手动备份");
-                    Log("手动备份完成：" + Path.GetFileName(backupPath));
+                    Log("手动备份完成：" + System.IO.Path.GetFileName(backupPath));
                     InvokeUI(delegate {
                         RefreshBackupList();
-                        MessageBox.Show(_win, "备份点创建成功！\n" + Path.GetFileName(backupPath), "备份完成", MessageBoxButton.OK, MessageBoxImage.Information);
+                        MessageBox.Show(_win, "备份点创建成功！\n" + System.IO.Path.GetFileName(backupPath), "备份完成", MessageBoxButton.OK, MessageBoxImage.Information);
                     });
                 }
                 catch (Exception ex)
@@ -688,15 +877,15 @@ namespace AntigravitySyncTool
                     Log("====== 开始回退到备份点 ======");
                     Log("目标备份：" + selected.FolderName);
                     string safety = CreateBackupSnapshot("before_restore", "回退前自动备份");
-                    Log("已创建安全备份：" + Path.GetFileName(safety));
+                    Log("已创建安全备份：" + System.IO.Path.GetFileName(safety));
 
                     EnsureDir(_localAgyDir);
                     int copied = 0;
                     int skipped = 0;
                     foreach (string sub in _syncSubDirs)
                     {
-                        string src = Path.Combine(selected.FolderPath, sub);
-                        string dst = Path.Combine(_localAgyDir, sub);
+                        string src = System.IO.Path.Combine(selected.FolderPath, sub);
+                        string dst = System.IO.Path.Combine(_localAgyDir, sub);
                         if (Directory.Exists(src))
                         {
                             if (Directory.Exists(dst)) ClearDirectory(dst);
@@ -704,7 +893,7 @@ namespace AntigravitySyncTool
                         }
                     }
 
-                    if (File.Exists(Path.Combine(selected.FolderPath, "conversation_summaries.db")))
+                    if (File.Exists(System.IO.Path.Combine(selected.FolderPath, "conversation_summaries.db")))
                     {
                         CopyDbFiles(selected.FolderPath, _localAgyDir, ref copied);
                     }
@@ -758,11 +947,11 @@ namespace AntigravitySyncTool
         private string CreateBackupSnapshot(string tag, string reason)
         {
             string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-            string folder = Path.Combine(_backupsDir, stamp + "_" + tag);
+            string folder = System.IO.Path.Combine(_backupsDir, stamp + "_" + tag);
             int idx = 1;
             while (Directory.Exists(folder))
             {
-                folder = Path.Combine(_backupsDir, stamp + "_" + tag + "_" + idx);
+                folder = System.IO.Path.Combine(_backupsDir, stamp + "_" + tag + "_" + idx);
                 idx++;
             }
             Directory.CreateDirectory(folder);
@@ -771,11 +960,11 @@ namespace AntigravitySyncTool
             int skipped = 0;
             foreach (string sub in _syncSubDirs)
             {
-                string src = Path.Combine(_localAgyDir, sub);
+                string src = System.IO.Path.Combine(_localAgyDir, sub);
                 if (!Directory.Exists(src)) continue;
-                CopyDirectoryRecursive(src, Path.Combine(folder, sub), true, ref copied, ref skipped);
+                CopyDirectoryRecursive(src, System.IO.Path.Combine(folder, sub), true, ref copied, ref skipped);
             }
-            bool hasDb = File.Exists(Path.Combine(_localAgyDir, "conversation_summaries.db"));
+            bool hasDb = File.Exists(System.IO.Path.Combine(_localAgyDir, "conversation_summaries.db"));
             if (hasDb)
             {
                 CopyDbFiles(_localAgyDir, folder, ref copied);
@@ -784,7 +973,7 @@ namespace AntigravitySyncTool
             int convCount = CountConversations(folder);
             string meta = string.Format("Time={0}\r\nReason={1}\r\nConvCount={2}\r\nHasDb={3}\r\n",
                 DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), reason, convCount, hasDb ? "1" : "0");
-            File.WriteAllText(Path.Combine(folder, "backup_meta.txt"), meta, Encoding.UTF8);
+            File.WriteAllText(System.IO.Path.Combine(folder, "backup_meta.txt"), meta, Encoding.UTF8);
             return folder;
         }
 
@@ -793,8 +982,8 @@ namespace AntigravitySyncTool
             EnsureDir(dstDir);
             foreach (string f in _dbFiles)
             {
-                string src = Path.Combine(srcDir, f);
-                string dst = Path.Combine(dstDir, f);
+                string src = System.IO.Path.Combine(srcDir, f);
+                string dst = System.IO.Path.Combine(dstDir, f);
                 if (File.Exists(src))
                 {
                     File.Copy(src, dst, true);
@@ -815,8 +1004,8 @@ namespace AntigravitySyncTool
             EnsureDir(dstDir);
             foreach (string file in Directory.GetFiles(srcDir))
             {
-                string fileName = Path.GetFileName(file);
-                string destFile = Path.Combine(dstDir, fileName);
+                string fileName = System.IO.Path.GetFileName(file);
+                string destFile = System.IO.Path.Combine(dstDir, fileName);
                 bool shouldCopy = true;
                 if (!forceOverwrite && File.Exists(destFile))
                 {
@@ -839,8 +1028,8 @@ namespace AntigravitySyncTool
             }
             foreach (string sub in Directory.GetDirectories(srcDir))
             {
-                string name = Path.GetFileName(sub);
-                CopyDirectoryRecursive(sub, Path.Combine(dstDir, name), forceOverwrite, ref copied, ref skipped);
+                string name = System.IO.Path.GetFileName(sub);
+                CopyDirectoryRecursive(sub, System.IO.Path.Combine(dstDir, name), forceOverwrite, ref copied, ref skipped);
             }
         }
 
@@ -860,7 +1049,7 @@ namespace AntigravitySyncTool
 
         private int CountConversations(string rootDir)
         {
-            string convDir = Path.Combine(rootDir, "conversations");
+            string convDir = System.IO.Path.Combine(rootDir, "conversations");
             if (!Directory.Exists(convDir)) return 0;
             try { return Directory.GetFiles(convDir).Length; } catch { return 0; }
         }
@@ -929,53 +1118,46 @@ namespace AntigravitySyncTool
 <Window xmlns=""http://schemas.microsoft.com/winfx/2006/xaml/presentation""
         xmlns:x=""http://schemas.microsoft.com/winfx/2006/xaml""
         Title=""Antigravity 对话中转工具""
-        Width=""860"" Height=""760"" MinWidth=""780"" MinHeight=""700""
+        Width=""860"" Height=""770"" MinWidth=""780"" MinHeight=""710""
         WindowStartupLocation=""CenterScreen""
-        Background=""#F3F5F8""
+        Background=""#EEF3F9""
         FontFamily=""Microsoft YaHei UI, Segoe UI""
         TextOptions.TextFormattingMode=""Display""
         UseLayoutRounding=""True"">
 
     <Window.Resources>
-        <Style x:Key=""CardStyle"" TargetType=""Border"">
-            <Setter Property=""Background"" Value=""#FFFFFF""/>
-            <Setter Property=""CornerRadius"" Value=""12""/>
-            <Setter Property=""BorderBrush"" Value=""#E5E7EB""/>
-            <Setter Property=""BorderThickness"" Value=""1""/>
+        <!-- Frosted Crystal Glass Card -->
+        <Style x:Key=""GlassCardStyle"" TargetType=""Border"">
+            <Setter Property=""Background"" Value=""#D9FFFFFF""/>
+            <Setter Property=""CornerRadius"" Value=""14""/>
+            <Setter Property=""BorderBrush"" Value=""#E6FFFFFF""/>
+            <Setter Property=""BorderThickness"" Value=""1.2""/>
             <Setter Property=""Padding"" Value=""20,16""/>
             <Setter Property=""Effect"">
                 <Setter.Value>
-                    <DropShadowEffect BlurRadius=""12"" ShadowDepth=""2"" Direction=""270"" Color=""#0F172A"" Opacity=""0.04""/>
+                    <DropShadowEffect BlurRadius=""18"" ShadowDepth=""3"" Direction=""270"" Color=""#0F172A"" Opacity=""0.06""/>
                 </Setter.Value>
             </Setter>
         </Style>
 
-        <Style x:Key=""TabNavStyle"" TargetType=""RadioButton"">
+        <!-- High-Contrast Sliding Segmented Tab Button -->
+        <Style x:Key=""GlassTabBtn"" TargetType=""RadioButton"">
             <Setter Property=""Cursor"" Value=""Hand""/>
             <Setter Property=""FontSize"" Value=""13.5""/>
             <Setter Property=""FontWeight"" Value=""SemiBold""/>
-            <Setter Property=""Foreground"" Value=""#475569""/>
-            <Setter Property=""Padding"" Value=""22,10""/>
-            <Setter Property=""Margin"" Value=""0,0,6,0""/>
+            <Setter Property=""Foreground"" Value=""#334155""/>
+            <Setter Property=""Padding"" Value=""22,8""/>
             <Setter Property=""Template"">
                 <Setter.Value>
                     <ControlTemplate TargetType=""RadioButton"">
-                        <Border x:Name=""bd"" Background=""#E2E8F0"" BorderBrush=""#CBD5E1"" BorderThickness=""1,1,1,0"" CornerRadius=""9,9,0,0"" Margin=""0,2,0,0"">
-                            <Grid>
-                                <Border x:Name=""topBar"" Height=""3"" VerticalAlignment=""Top"" Background=""Transparent"" CornerRadius=""9,9,0,0""/>
-                                <ContentPresenter HorizontalAlignment=""Center"" VerticalAlignment=""Center"" Margin=""{TemplateBinding Padding}""/>
-                            </Grid>
+                        <Border x:Name=""bd"" Background=""Transparent"" CornerRadius=""8"" Padding=""{TemplateBinding Padding}"">
+                            <ContentPresenter HorizontalAlignment=""Center"" VerticalAlignment=""Center""/>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property=""IsMouseOver"" Value=""True"">
-                                <Setter TargetName=""bd"" Property=""Background"" Value=""#EDF2F7""/>
                                 <Setter Property=""Foreground"" Value=""#0F172A""/>
                             </Trigger>
                             <Trigger Property=""IsChecked"" Value=""True"">
-                                <Setter TargetName=""bd"" Property=""Background"" Value=""#F3F5F8""/>
-                                <Setter TargetName=""bd"" Property=""BorderBrush"" Value=""#CBD5E1""/>
-                                <Setter TargetName=""bd"" Property=""Margin"" Value=""0,0,0,-1""/>
-                                <Setter TargetName=""topBar"" Property=""Background"" Value=""#2563EB""/>
                                 <Setter Property=""Foreground"" Value=""#1D4ED8""/>
                                 <Setter Property=""FontWeight"" Value=""Bold""/>
                             </Trigger>
@@ -985,25 +1167,27 @@ namespace AntigravitySyncTool
             </Setter>
         </Style>
 
-        <Style x:Key=""ModernTextBox"" TargetType=""TextBox"">
+        <!-- Crystal Input Box -->
+        <Style x:Key=""GlassTextBox"" TargetType=""TextBox"">
             <Setter Property=""Height"" Value=""36""/>
             <Setter Property=""Padding"" Value=""12,0""/>
             <Setter Property=""VerticalContentAlignment"" Value=""Center""/>
             <Setter Property=""FontSize"" Value=""13""/>
-            <Setter Property=""Foreground"" Value=""#111827""/>
-            <Setter Property=""Background"" Value=""#FFFFFF""/>
-            <Setter Property=""BorderBrush"" Value=""#D1D5DB""/>
+            <Setter Property=""Foreground"" Value=""#0F172A""/>
+            <Setter Property=""Background"" Value=""#EBFFFFFF""/>
+            <Setter Property=""BorderBrush"" Value=""#CBD5E1""/>
             <Setter Property=""BorderThickness"" Value=""1""/>
             <Setter Property=""Template"">
                 <Setter.Value>
                     <ControlTemplate TargetType=""TextBox"">
-                        <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" BorderBrush=""{TemplateBinding BorderBrush}"" BorderThickness=""{TemplateBinding BorderThickness}"" CornerRadius=""8"">
+                        <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" BorderBrush=""{TemplateBinding BorderBrush}"" BorderThickness=""{TemplateBinding BorderThickness}"" CornerRadius=""9"">
                             <ScrollViewer x:Name=""PART_ContentHost"" Margin=""2,0"" VerticalAlignment=""Center""/>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property=""IsKeyboardFocused"" Value=""True"">
                                 <Setter TargetName=""bd"" Property=""BorderBrush"" Value=""#2563EB""/>
                                 <Setter TargetName=""bd"" Property=""BorderThickness"" Value=""1.5""/>
+                                <Setter TargetName=""bd"" Property=""Background"" Value=""#FFFFFFFF""/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -1011,24 +1195,43 @@ namespace AntigravitySyncTool
             </Setter>
         </Style>
 
+        <!-- Animated Lift Button Base -->
         <Style x:Key=""BaseBtn"" TargetType=""Button"">
             <Setter Property=""Height"" Value=""36""/>
             <Setter Property=""Padding"" Value=""16,0""/>
             <Setter Property=""FontSize"" Value=""13""/>
             <Setter Property=""Cursor"" Value=""Hand""/>
             <Setter Property=""BorderThickness"" Value=""1""/>
+            <Setter Property=""RenderTransformOrigin"" Value=""0.5,0.5""/>
             <Setter Property=""Template"">
                 <Setter.Value>
                     <ControlTemplate TargetType=""Button"">
-                        <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" BorderBrush=""{TemplateBinding BorderBrush}"" BorderThickness=""{TemplateBinding BorderThickness}"" CornerRadius=""8"" Padding=""{TemplateBinding Padding}"">
+                        <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" BorderBrush=""{TemplateBinding BorderBrush}"" BorderThickness=""{TemplateBinding BorderThickness}"" CornerRadius=""9"" Padding=""{TemplateBinding Padding}"">
+                            <Border.RenderTransform>
+                                <TranslateTransform x:Name=""tt"" Y=""0""/>
+                            </Border.RenderTransform>
                             <ContentPresenter HorizontalAlignment=""Center"" VerticalAlignment=""Center""/>
                         </Border>
                         <ControlTemplate.Triggers>
+                            <EventTrigger RoutedEvent=""MouseEnter"">
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName=""tt"" Storyboard.TargetProperty=""Y"" To=""-1.5"" Duration=""0:0:0.14""/>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </EventTrigger>
+                            <EventTrigger RoutedEvent=""MouseLeave"">
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName=""tt"" Storyboard.TargetProperty=""Y"" To=""0"" Duration=""0:0:0.16""/>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </EventTrigger>
                             <Trigger Property=""IsMouseOver"" Value=""True"">
-                                <Setter TargetName=""bd"" Property=""Opacity"" Value=""0.88""/>
+                                <Setter TargetName=""bd"" Property=""Opacity"" Value=""0.93""/>
                             </Trigger>
                             <Trigger Property=""IsPressed"" Value=""True"">
-                                <Setter TargetName=""bd"" Property=""Opacity"" Value=""0.76""/>
+                                <Setter TargetName=""bd"" Property=""Opacity"" Value=""0.82""/>
                             </Trigger>
                             <Trigger Property=""IsEnabled"" Value=""False"">
                                 <Setter TargetName=""bd"" Property=""Opacity"" Value=""0.45""/>
@@ -1040,9 +1243,9 @@ namespace AntigravitySyncTool
         </Style>
 
         <Style x:Key=""SecondaryBtn"" TargetType=""Button"" BasedOn=""{StaticResource BaseBtn}"">
-            <Setter Property=""Background"" Value=""#F9FAFB""/>
-            <Setter Property=""BorderBrush"" Value=""#D1D5DB""/>
-            <Setter Property=""Foreground"" Value=""#1F2937""/>
+            <Setter Property=""Background"" Value=""#E8FFFFFF""/>
+            <Setter Property=""BorderBrush"" Value=""#CBD5E1""/>
+            <Setter Property=""Foreground"" Value=""#1E293B""/>
         </Style>
 
         <Style x:Key=""LinkBtn"" TargetType=""Button"">
@@ -1050,6 +1253,7 @@ namespace AntigravitySyncTool
             <Setter Property=""BorderThickness"" Value=""0""/>
             <Setter Property=""Foreground"" Value=""#2563EB""/>
             <Setter Property=""FontSize"" Value=""12.5""/>
+            <Setter Property=""FontWeight"" Value=""SemiBold""/>
             <Setter Property=""Cursor"" Value=""Hand""/>
             <Setter Property=""Template"">
                 <Setter.Value>
@@ -1068,26 +1272,62 @@ namespace AntigravitySyncTool
         <Style x:Key=""PrimaryBlueBtn"" TargetType=""Button"" BasedOn=""{StaticResource BaseBtn}"">
             <Setter Property=""Height"" Value=""44""/>
             <Setter Property=""FontSize"" Value=""14""/>
-            <Setter Property=""FontWeight"" Value=""SemiBold""/>
-            <Setter Property=""Background"" Value=""#2563EB""/>
-            <Setter Property=""BorderBrush"" Value=""#2563EB""/>
+            <Setter Property=""FontWeight"" Value=""Bold""/>
+            <Setter Property=""BorderBrush"" Value=""#3B82F6""/>
             <Setter Property=""Foreground"" Value=""#FFFFFF""/>
+            <Setter Property=""Background"">
+                <Setter.Value>
+                    <LinearGradientBrush StartPoint=""0,0"" EndPoint=""1,1"">
+                        <GradientStop Color=""#3B82F6"" Offset=""0""/>
+                        <GradientStop Color=""#1D4ED8"" Offset=""1""/>
+                    </LinearGradientBrush>
+                </Setter.Value>
+            </Setter>
+            <Setter Property=""Effect"">
+                <Setter.Value>
+                    <DropShadowEffect BlurRadius=""14"" ShadowDepth=""4"" Direction=""270"" Color=""#2563EB"" Opacity=""0.28""/>
+                </Setter.Value>
+            </Setter>
         </Style>
 
         <Style x:Key=""PrimaryGreenBtn"" TargetType=""Button"" BasedOn=""{StaticResource BaseBtn}"">
             <Setter Property=""Height"" Value=""44""/>
             <Setter Property=""FontSize"" Value=""14""/>
-            <Setter Property=""FontWeight"" Value=""SemiBold""/>
-            <Setter Property=""Background"" Value=""#059669""/>
-            <Setter Property=""BorderBrush"" Value=""#059669""/>
+            <Setter Property=""FontWeight"" Value=""Bold""/>
+            <Setter Property=""BorderBrush"" Value=""#10B981""/>
             <Setter Property=""Foreground"" Value=""#FFFFFF""/>
+            <Setter Property=""Background"">
+                <Setter.Value>
+                    <LinearGradientBrush StartPoint=""0,0"" EndPoint=""1,1"">
+                        <GradientStop Color=""#10B981"" Offset=""0""/>
+                        <GradientStop Color=""#047857"" Offset=""1""/>
+                    </LinearGradientBrush>
+                </Setter.Value>
+            </Setter>
+            <Setter Property=""Effect"">
+                <Setter.Value>
+                    <DropShadowEffect BlurRadius=""14"" ShadowDepth=""4"" Direction=""270"" Color=""#059669"" Opacity=""0.28""/>
+                </Setter.Value>
+            </Setter>
         </Style>
 
         <Style x:Key=""DangerBtn"" TargetType=""Button"" BasedOn=""{StaticResource BaseBtn}"">
-            <Setter Property=""FontWeight"" Value=""SemiBold""/>
-            <Setter Property=""Background"" Value=""#DC2626""/>
-            <Setter Property=""BorderBrush"" Value=""#DC2626""/>
+            <Setter Property=""FontWeight"" Value=""Bold""/>
+            <Setter Property=""BorderBrush"" Value=""#EF4444""/>
             <Setter Property=""Foreground"" Value=""#FFFFFF""/>
+            <Setter Property=""Background"">
+                <Setter.Value>
+                    <LinearGradientBrush StartPoint=""0,0"" EndPoint=""1,1"">
+                        <GradientStop Color=""#EF4444"" Offset=""0""/>
+                        <GradientStop Color=""#B91C1C"" Offset=""1""/>
+                    </LinearGradientBrush>
+                </Setter.Value>
+            </Setter>
+            <Setter Property=""Effect"">
+                <Setter.Value>
+                    <DropShadowEffect BlurRadius=""12"" ShadowDepth=""3"" Direction=""270"" Color=""#DC2626"" Opacity=""0.25""/>
+                </Setter.Value>
+            </Setter>
         </Style>
 
         <Style x:Key=""BackupListItem"" TargetType=""ListBoxItem"">
@@ -1098,17 +1338,18 @@ namespace AntigravitySyncTool
             <Setter Property=""Template"">
                 <Setter.Value>
                     <ControlTemplate TargetType=""ListBoxItem"">
-                        <Border x:Name=""bd"" Background=""Transparent"" CornerRadius=""6"" Padding=""{TemplateBinding Padding}"" Margin=""2,1"">
+                        <Border x:Name=""bd"" Background=""Transparent"" BorderBrush=""Transparent"" BorderThickness=""1"" CornerRadius=""8"" Padding=""{TemplateBinding Padding}"" Margin=""2,2"">
                             <ContentPresenter VerticalAlignment=""Center""/>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property=""IsMouseOver"" Value=""True"">
-                                <Setter TargetName=""bd"" Property=""Background"" Value=""#F1F5F9""/>
+                                <Setter TargetName=""bd"" Property=""Background"" Value=""#CCEFF6FF""/>
                             </Trigger>
                             <Trigger Property=""IsSelected"" Value=""True"">
-                                <Setter TargetName=""bd"" Property=""Background"" Value=""#EFF6FF""/>
+                                <Setter TargetName=""bd"" Property=""Background"" Value=""#DBEAFE""/>
+                                <Setter TargetName=""bd"" Property=""BorderBrush"" Value=""#93C5FD""/>
                                 <Setter Property=""Foreground"" Value=""#1D4ED8""/>
-                                <Setter Property=""FontWeight"" Value=""SemiBold""/>
+                                <Setter Property=""FontWeight"" Value=""Bold""/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -1117,219 +1358,277 @@ namespace AntigravitySyncTool
         </Style>
     </Window.Resources>
 
-    <DockPanel LastChildFill=""True"">
-        <!-- Top Header + Browser-style Tab Strip -->
-        <StackPanel DockPanel.Dock=""Top"">
-            <Border Background=""#FFFFFF"" Padding=""24,14,24,12"">
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width=""*""/>
-                        <ColumnDefinition Width=""Auto""/>
-                    </Grid.ColumnDefinitions>
-                    <StackPanel Grid.Column=""0"" VerticalAlignment=""Center"">
-                        <TextBlock Text=""Antigravity 对话记录中转工具"" FontSize=""19"" FontWeight=""Bold"" Foreground=""#0F172A""/>
-                        <TextBlock Text=""支持 OneDrive、U 盘或任意中转目录 · 安全导出 / 导入 / 一键回退"" FontSize=""12"" Foreground=""#64748B"" Margin=""0,3,0,0""/>
-                    </StackPanel>
-                    <Border x:Name=""BdProcPill"" Grid.Column=""1"" VerticalAlignment=""Center"" Background=""#ECFDF5"" BorderBrush=""#A7F3D0"" BorderThickness=""1"" CornerRadius=""15"" Padding=""13,6"">
-                        <TextBlock x:Name=""TxtProcStatus"" Text=""● 检测中..."" FontSize=""12.5"" FontWeight=""SemiBold"" Foreground=""#047857""/>
-                    </Border>
-                </Grid>
-            </Border>
-            <Border Background=""#EAEEF4"" BorderBrush=""#CBD5E1"" BorderThickness=""0,1,0,1"" Padding=""24,8,24,0"">
-                <StackPanel Orientation=""Horizontal"">
-                    <RadioButton x:Name=""TabBtnSync"" GroupName=""MainTabs"" Content=""同步中转"" IsChecked=""True"" Style=""{StaticResource TabNavStyle}""/>
-                    <RadioButton x:Name=""TabBtnBackup"" GroupName=""MainTabs"" Content=""备份回退与日志 (0)"" Style=""{StaticResource TabNavStyle}""/>
-                </StackPanel>
-            </Border>
-        </StackPanel>
+    <!-- Crystal Backdrop Canvas -->
+    <Border x:Name=""RootSurface"">
+        <Border.Background>
+            <LinearGradientBrush StartPoint=""0,0"" EndPoint=""1,1"">
+                <GradientStop Color=""#E6F2FE"" Offset=""0""/>
+                <GradientStop Color=""#F1F5F9"" Offset=""0.5""/>
+                <GradientStop Color=""#E8EDFE"" Offset=""1""/>
+            </LinearGradientBrush>
+        </Border.Background>
 
-        <!-- Main Body (Zero outer scrolling!) -->
-        <Grid Margin=""24,16,24,18"">
+        <Grid ClipToBounds=""True"">
+            <!-- Subtle Ambient Floating Crystal Orbs -->
+            <Ellipse Width=""380"" Height=""380"" HorizontalAlignment=""Left"" VerticalAlignment=""Top"" Margin=""-100,-120,0,0"" Opacity=""0.28"" IsHitTestVisible=""False"">
+                <Ellipse.RenderTransform>
+                    <TranslateTransform x:Name=""Orb1Transform""/>
+                </Ellipse.RenderTransform>
+                <Ellipse.Fill>
+                    <RadialGradientBrush>
+                        <GradientStop Color=""#38BDF8"" Offset=""0""/>
+                        <GradientStop Color=""#0038BDF8"" Offset=""1""/>
+                    </RadialGradientBrush>
+                </Ellipse.Fill>
+            </Ellipse>
 
-            <!-- TAB 1: Sync Panel -->
-            <Grid x:Name=""PanelSync"" Visibility=""Visible"">
-                <Grid.RowDefinitions>
-                    <RowDefinition Height=""Auto""/>
-                    <RowDefinition Height=""14""/>
-                    <RowDefinition Height=""Auto""/>
-                    <RowDefinition Height=""14""/>
-                    <RowDefinition Height=""*""/>
-                </Grid.RowDefinitions>
+            <Ellipse Width=""420"" Height=""420"" HorizontalAlignment=""Right"" VerticalAlignment=""Bottom"" Margin=""0,0,-120,-130"" Opacity=""0.26"" IsHitTestVisible=""False"">
+                <Ellipse.RenderTransform>
+                    <TranslateTransform x:Name=""Orb2Transform""/>
+                </Ellipse.RenderTransform>
+                <Ellipse.Fill>
+                    <RadialGradientBrush>
+                        <GradientStop Color=""#818CF8"" Offset=""0""/>
+                        <GradientStop Color=""#00818CF8"" Offset=""1""/>
+                    </RadialGradientBrush>
+                </Ellipse.Fill>
+            </Ellipse>
 
-                <!-- Card 1: Local + Relay Paths -->
-                <Border Grid.Row=""0"" Style=""{StaticResource CardStyle}"">
+            <!-- Foreground Content -->
+            <DockPanel LastChildFill=""True"">
+                <!-- Frosted Glass Header -->
+                <Border DockPanel.Dock=""Top"" Background=""#B8FFFFFF"" BorderBrush=""#CCCBD5E1"" BorderThickness=""0,0,0,1"" Padding=""24,14,24,14"">
                     <StackPanel>
-                        <StackPanel Orientation=""Horizontal"" Margin=""0,0,0,10"">
-                            <Border Width=""4"" Height=""16"" CornerRadius=""2"" Background=""#2563EB"" Margin=""0,0,9,0""/>
-                            <TextBlock Text=""本机与中转站路径"" FontSize=""15"" FontWeight=""Bold"" Foreground=""#111827"" VerticalAlignment=""Center""/>
-                            <TextBlock Text=""本机自动识别 · 中转站首次选择后自动记住"" FontSize=""12"" Foreground=""#6B7280"" VerticalAlignment=""Center"" Margin=""12,1,0,0""/>
-                        </StackPanel>
-
-                        <!-- Local row -->
-                        <Grid Margin=""0,0,0,8"">
+                        <Grid Margin=""0,0,0,12"">
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width=""78""/>
                                 <ColumnDefinition Width=""*""/>
                                 <ColumnDefinition Width=""Auto""/>
                             </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column=""0"" Text=""本机目录"" FontSize=""13"" FontWeight=""SemiBold"" Foreground=""#334155"" VerticalAlignment=""Center""/>
-                            <Border Grid.Column=""1"" Background=""#F8FAFC"" BorderBrush=""#E2E8F0"" BorderThickness=""1"" CornerRadius=""8"" Padding=""11,7"">
-                                <TextBlock x:Name=""TxtLocalPath"" FontFamily=""Consolas, Microsoft YaHei UI"" FontSize=""12.5"" Foreground=""#334155"" TextTrimming=""CharacterEllipsis""/>
-                            </Border>
-                            <Button x:Name=""BtnOpenLocal"" Grid.Column=""2"" Content=""打开"" Style=""{StaticResource SecondaryBtn}"" Height=""34"" Margin=""8,0,0,0""/>
-                        </Grid>
+                            <StackPanel Grid.Column=""0"" VerticalAlignment=""Center"">
+                                <TextBlock Text=""Antigravity 对话记录中转工具"" FontSize=""19"" FontWeight=""Bold"" Foreground=""#0F172A""/>
+                                <TextBlock Text=""Win11 云母冰晶风格 · 支持 OneDrive / U 盘安全导出、导入与一键回退"" FontSize=""12"" Foreground=""#475569"" Margin=""0,3,0,0""/>
+                            </StackPanel>
 
-                        <!-- Local inline stats -->
-                        <StackPanel Orientation=""Horizontal"" Margin=""78,0,0,12"">
-                            <Border Background=""#EFF6FF"" CornerRadius=""6"" Padding=""10,4"" Margin=""0,0,8,0"">
-                                <TextBlock x:Name=""TxtStatConv"" Text=""对话文件：-"" FontSize=""12"" FontWeight=""SemiBold"" Foreground=""#1D4ED8""/>
-                            </Border>
-                            <Border Background=""#F5F3FF"" CornerRadius=""6"" Padding=""10,4"" Margin=""0,0,8,0"">
-                                <TextBlock x:Name=""TxtStatBrain"" Text=""Brain 目录：-"" FontSize=""12"" FontWeight=""SemiBold"" Foreground=""#6D28D9""/>
-                            </Border>
-                            <Border Background=""#ECFDF5"" CornerRadius=""6"" Padding=""10,4"">
-                                <TextBlock x:Name=""TxtStatDb"" Text=""索引 DB：-"" FontSize=""12"" FontWeight=""SemiBold"" Foreground=""#047857""/>
-                            </Border>
-                        </StackPanel>
-
-                        <Border Height=""1"" Background=""#F1F5F9"" Margin=""0,0,0,12""/>
-
-                        <!-- Relay row -->
-                        <Grid Margin=""0,0,0,8"">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width=""78""/>
-                                <ColumnDefinition Width=""*""/>
-                                <ColumnDefinition Width=""Auto""/>
-                                <ColumnDefinition Width=""Auto""/>
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column=""0"" Text=""中转目录"" FontSize=""13"" FontWeight=""SemiBold"" Foreground=""#334155"" VerticalAlignment=""Center""/>
-                            <TextBox x:Name=""TxtRelayPath"" Grid.Column=""1"" Style=""{StaticResource ModernTextBox}""/>
-                            <Button x:Name=""BtnBrowse"" Grid.Column=""2"" Content=""浏览..."" Style=""{StaticResource SecondaryBtn}"" Margin=""8,0,0,0""/>
-                            <Button x:Name=""BtnOpenRelay"" Grid.Column=""3"" Content=""打开"" Style=""{StaticResource SecondaryBtn}"" Margin=""8,0,0,0""/>
-                        </Grid>
-
-                        <Border Background=""#F8FAFC"" CornerRadius=""6"" Padding=""10,6"" Margin=""78,0,0,0"">
-                            <TextBlock x:Name=""TxtRelayMeta"" Text=""检测中..."" FontSize=""12"" Foreground=""#475569"" TextTrimming=""CharacterEllipsis""/>
-                        </Border>
-                    </StackPanel>
-                </Border>
-
-                <!-- Card 2: Export / Import -->
-                <Border Grid.Row=""2"" Style=""{StaticResource CardStyle}"">
-                    <StackPanel>
-                        <StackPanel Orientation=""Horizontal"" Margin=""0,0,0,12"">
-                            <Border Width=""4"" Height=""16"" CornerRadius=""2"" Background=""#059669"" Margin=""0,0,9,0""/>
-                            <TextBlock Text=""导出与导入"" FontSize=""15"" FontWeight=""Bold"" Foreground=""#111827"" VerticalAlignment=""Center""/>
-                            <TextBlock Text=""请在关闭 Antigravity 客户端后执行"" FontSize=""12"" Foreground=""#6B7280"" VerticalAlignment=""Center"" Margin=""12,1,0,0""/>
-                        </StackPanel>
-
-                        <Border Background=""#F8FAFC"" CornerRadius=""8"" Padding=""14,10"" Margin=""0,0,0,14"">
-                            <StackPanel>
-                                <CheckBox x:Name=""ChkIncludeDb"" Content=""同时同步对话列表索引 (conversation__summaries.db)"" IsChecked=""True"" FontSize=""13"" Foreground=""#1E293B"" Margin=""0,0,0,8""/>
-                                <StackPanel Orientation=""Horizontal"" Margin=""0,0,0,5"">
-                                    <TextBlock Text=""导入策略："" FontSize=""13"" FontWeight=""SemiBold"" Foreground=""#334155"" VerticalAlignment=""Center"" Margin=""0,0,10,0""/>
-                                    <RadioButton x:Name=""RbMerge"" GroupName=""ImportMode"" Content=""增量合并（推荐：保留双方独有对话，同文件按最新时间更新）"" IsChecked=""True"" FontSize=""13"" Foreground=""#1E293B"" VerticalAlignment=""Center""/>
+                            <!-- Breathing Status Pill -->
+                            <Border x:Name=""BdProcPill"" Grid.Column=""1"" VerticalAlignment=""Center"" Background=""#E6ECFDF5"" BorderBrush=""#A7F3D0"" BorderThickness=""1"" CornerRadius=""16"" Padding=""14,7"">
+                                <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"">
+                                    <Grid Width=""12"" Height=""12"" Margin=""0,0,8,0"" VerticalAlignment=""Center"">
+                                        <Ellipse x:Name=""DotProcPulse"" Width=""8"" Height=""8"" Fill=""#34D399"" RenderTransformOrigin=""0.5,0.5"">
+                                            <Ellipse.RenderTransform>
+                                                <ScaleTransform ScaleX=""1"" ScaleY=""1""/>
+                                            </Ellipse.RenderTransform>
+                                        </Ellipse>
+                                        <Ellipse x:Name=""DotProcSolid"" Width=""8"" Height=""8"" Fill=""#059669""/>
+                                    </Grid>
+                                    <TextBlock x:Name=""TxtProcStatus"" Text=""检测中..."" FontSize=""12.5"" FontWeight=""SemiBold"" Foreground=""#047857"" VerticalAlignment=""Center""/>
                                 </StackPanel>
-                                <RadioButton x:Name=""RbOverwrite"" GroupName=""ImportMode"" Content=""完全覆盖（先自动备份本机，再以中转站内容为准覆盖本机）"" FontSize=""13"" Foreground=""#1E293B"" Margin=""75,0,0,0""/>
-                            </StackPanel>
-                        </Border>
-
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width=""*""/>
-                                <ColumnDefinition Width=""14""/>
-                                <ColumnDefinition Width=""*""/>
-                            </Grid.ColumnDefinitions>
-                            <Button x:Name=""BtnExport"" Grid.Column=""0"" Content=""导出到中转站  (本机 → 中转站)"" Style=""{StaticResource PrimaryBlueBtn}""/>
-                            <Button x:Name=""BtnImport"" Grid.Column=""2"" Content=""从中转站导入本机  (先自动备份 → 再导入)"" Style=""{StaticResource PrimaryGreenBtn}""/>
+                            </Border>
                         </Grid>
+
+                        <!-- Prominent Deeper-Contrast Sliding Tab Bar -->
+                        <Border HorizontalAlignment=""Left"" Background=""#C2CFE0"" BorderBrush=""#A9B9CE"" BorderThickness=""1"" CornerRadius=""11"" Padding=""4"">
+                            <Grid>
+                                <Border x:Name=""TabSlider"" HorizontalAlignment=""Left"" VerticalAlignment=""Stretch"" Width=""108"" Background=""#FFFFFF"" CornerRadius=""8"">
+                                    <Border.RenderTransform>
+                                        <TranslateTransform x:Name=""TabSliderTransform"" X=""0""/>
+                                    </Border.RenderTransform>
+                                    <Border.Effect>
+                                        <DropShadowEffect BlurRadius=""8"" ShadowDepth=""2"" Direction=""270"" Color=""#0F172A"" Opacity=""0.14""/>
+                                    </Border.Effect>
+                                </Border>
+                                <StackPanel Orientation=""Horizontal"">
+                                    <RadioButton x:Name=""TabBtnSync"" GroupName=""MainTabs"" Content=""同步中转"" IsChecked=""True"" Style=""{StaticResource GlassTabBtn}""/>
+                                    <RadioButton x:Name=""TabBtnBackup"" GroupName=""MainTabs"" Content=""备份回退与日志 (0)"" Style=""{StaticResource GlassTabBtn}"" Margin=""4,0,0,0""/>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
                     </StackPanel>
                 </Border>
 
-                <!-- Card 3: Lightweight Status Bar -->
-                <Border Grid.Row=""4"" Style=""{StaticResource CardStyle}"" Padding=""20,12"">
-                    <DockPanel LastChildFill=""True"">
-                        <Grid DockPanel.Dock=""Top"" Margin=""0,0,0,8"">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width=""Auto""/>
-                                <ColumnDefinition Width=""*""/>
-                                <ColumnDefinition Width=""Auto""/>
-                            </Grid.ColumnDefinitions>
-                            <StackPanel Grid.Column=""0"" Orientation=""Horizontal"" VerticalAlignment=""Center"">
-                                <Border Width=""4"" Height=""14"" CornerRadius=""2"" Background=""#64748B"" Margin=""0,0,8,0""/>
-                                <TextBlock Text=""实时状态"" FontSize=""13.5"" FontWeight=""Bold"" Foreground=""#334155""/>
+                <!-- Main Body -->
+                <Grid Margin=""24,16,24,18"">
+
+                    <!-- TAB 1: Sync Panel -->
+                    <Grid x:Name=""PanelSync"" Visibility=""Visible"">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height=""Auto""/>
+                            <RowDefinition Height=""14""/>
+                            <RowDefinition Height=""Auto""/>
+                            <RowDefinition Height=""14""/>
+                            <RowDefinition Height=""*""/>
+                        </Grid.RowDefinitions>
+
+                        <!-- Card 1: Local + Relay Paths -->
+                        <Border Grid.Row=""0"" Style=""{StaticResource GlassCardStyle}"">
+                            <StackPanel>
+                                <StackPanel Orientation=""Horizontal"" Margin=""0,0,0,10"">
+                                    <Border Width=""4"" Height=""16"" CornerRadius=""2"" Background=""#2563EB"" Margin=""0,0,9,0""/>
+                                    <TextBlock Text=""本机与中转站路径"" FontSize=""15"" FontWeight=""Bold"" Foreground=""#0F172A"" VerticalAlignment=""Center""/>
+                                    <TextBlock Text=""本机自动识别 · 中转站首次选择后自动记住"" FontSize=""12"" Foreground=""#64748B"" VerticalAlignment=""Center"" Margin=""12,1,0,0""/>
+                                </StackPanel>
+
+                                <Grid Margin=""0,0,0,8"">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width=""78""/>
+                                        <ColumnDefinition Width=""*""/>
+                                        <ColumnDefinition Width=""Auto""/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column=""0"" Text=""本机目录"" FontSize=""13"" FontWeight=""SemiBold"" Foreground=""#334155"" VerticalAlignment=""Center""/>
+                                    <Border Grid.Column=""1"" Background=""#B8F1F5F9"" BorderBrush=""#CBD5E1"" BorderThickness=""1"" CornerRadius=""9"" Padding=""12,7"">
+                                        <TextBlock x:Name=""TxtLocalPath"" FontFamily=""Consolas, Microsoft YaHei UI"" FontSize=""12.5"" Foreground=""#334155"" TextTrimming=""CharacterEllipsis""/>
+                                    </Border>
+                                    <Button x:Name=""BtnOpenLocal"" Grid.Column=""2"" Content=""打开"" Style=""{StaticResource SecondaryBtn}"" Height=""34"" Margin=""8,0,0,0""/>
+                                </Grid>
+
+                                <StackPanel Orientation=""Horizontal"" Margin=""78,0,0,12"">
+                                    <Border Background=""#CCDBEAFE"" CornerRadius=""7"" Padding=""10,4"" Margin=""0,0,8,0"">
+                                        <TextBlock x:Name=""TxtStatConv"" Text=""对话文件：-"" FontSize=""12"" FontWeight=""SemiBold"" Foreground=""#1D4ED8""/>
+                                    </Border>
+                                    <Border Background=""#CCEDE9FE"" CornerRadius=""7"" Padding=""10,4"" Margin=""0,0,8,0"">
+                                        <TextBlock x:Name=""TxtStatBrain"" Text=""Brain 目录：-"" FontSize=""12"" FontWeight=""SemiBold"" Foreground=""#6D28D9""/>
+                                    </Border>
+                                    <Border Background=""#CCD1FAE5"" CornerRadius=""7"" Padding=""10,4"">
+                                        <TextBlock x:Name=""TxtStatDb"" Text=""索引 DB：-"" FontSize=""12"" FontWeight=""SemiBold"" Foreground=""#047857""/>
+                                    </Border>
+                                </StackPanel>
+
+                                <Border Height=""1"" Background=""#B8CBD5E1"" Margin=""0,0,0,12""/>
+
+                                <Grid Margin=""0,0,0,8"">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width=""78""/>
+                                        <ColumnDefinition Width=""*""/>
+                                        <ColumnDefinition Width=""Auto""/>
+                                        <ColumnDefinition Width=""Auto""/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column=""0"" Text=""中转目录"" FontSize=""13"" FontWeight=""SemiBold"" Foreground=""#334155"" VerticalAlignment=""Center""/>
+                                    <TextBox x:Name=""TxtRelayPath"" Grid.Column=""1"" Style=""{StaticResource GlassTextBox}""/>
+                                    <Button x:Name=""BtnBrowse"" Grid.Column=""2"" Content=""浏览..."" Style=""{StaticResource SecondaryBtn}"" Margin=""8,0,0,0""/>
+                                    <Button x:Name=""BtnOpenRelay"" Grid.Column=""3"" Content=""打开"" Style=""{StaticResource SecondaryBtn}"" Margin=""8,0,0,0""/>
+                                </Grid>
+
+                                <Border Background=""#B8F1F5F9"" CornerRadius=""7"" Padding=""10,6"" Margin=""78,0,0,0"">
+                                    <TextBlock x:Name=""TxtRelayMeta"" Text=""检测中..."" FontSize=""12"" Foreground=""#475569"" TextTrimming=""CharacterEllipsis""/>
+                                </Border>
                             </StackPanel>
-                            <ProgressBar x:Name=""ProgressSync"" Grid.Column=""1"" Height=""6"" Margin=""16,0,16,0"" VerticalAlignment=""Center"" Foreground=""#2563EB"" Background=""#E2E8F0"" BorderThickness=""0""/>
-                            <Button x:Name=""BtnJumpLog"" Grid.Column=""2"" Content=""查看详细日志 →"" Style=""{StaticResource LinkBtn}"" VerticalAlignment=""Center""/>
-                        </Grid>
-                        <TextBox x:Name=""TxtMiniLog"" IsReadOnly=""True"" TextWrapping=""Wrap"" VerticalScrollBarVisibility=""Auto""
-                                 Padding=""10,6"" FontFamily=""Consolas, Microsoft YaHei UI"" FontSize=""12""
-                                 Background=""#F8FAFC"" Foreground=""#475569"" BorderBrush=""#E2E8F0"" BorderThickness=""1""/>
-                    </DockPanel>
-                </Border>
-            </Grid>
+                        </Border>
 
-            <!-- TAB 2: Backup & Detailed Log Panel -->
-            <Grid x:Name=""PanelBackup"" Visibility=""Collapsed"">
-                <Grid.RowDefinitions>
-                    <RowDefinition Height=""*""/>
-                    <RowDefinition Height=""14""/>
-                    <RowDefinition Height=""220""/>
-                </Grid.RowDefinitions>
+                        <!-- Card 2: Export / Import -->
+                        <Border Grid.Row=""2"" Style=""{StaticResource GlassCardStyle}"">
+                            <StackPanel>
+                                <StackPanel Orientation=""Horizontal"" Margin=""0,0,0,12"">
+                                    <Border Width=""4"" Height=""16"" CornerRadius=""2"" Background=""#059669"" Margin=""0,0,9,0""/>
+                                    <TextBlock Text=""导出与导入"" FontSize=""15"" FontWeight=""Bold"" Foreground=""#0F172A"" VerticalAlignment=""Center""/>
+                                    <TextBlock Text=""请在关闭 Antigravity 客户端后执行"" FontSize=""12"" Foreground=""#64748B"" VerticalAlignment=""Center"" Margin=""12,1,0,0""/>
+                                </StackPanel>
 
-                <!-- Card 1: Backup Points List -->
-                <Border Grid.Row=""0"" Style=""{StaticResource CardStyle}"">
-                    <DockPanel LastChildFill=""True"">
-                        <StackPanel DockPanel.Dock=""Top"" Orientation=""Horizontal"" Margin=""0,0,0,12"">
-                            <Border Width=""4"" Height=""16"" CornerRadius=""2"" Background=""#DC2626"" Margin=""0,0,9,0""/>
-                            <TextBlock Text=""本机备份点列表"" FontSize=""15"" FontWeight=""Bold"" Foreground=""#111827"" VerticalAlignment=""Center""/>
-                            <TextBlock Text=""导入前自动创建快照；如导入后异常，选中任意备份点即可一键回退"" FontSize=""12"" Foreground=""#6B7280"" VerticalAlignment=""Center"" Margin=""12,1,0,0""/>
-                        </StackPanel>
+                                <Border Background=""#B8F1F5F9"" CornerRadius=""10"" Padding=""14,10"" Margin=""0,0,0,14"">
+                                    <StackPanel>
+                                        <CheckBox x:Name=""ChkIncludeDb"" Content=""同时同步对话列表索引 (conversation__summaries.db)"" IsChecked=""True"" FontSize=""13"" Foreground=""#1E293B"" Margin=""0,0,0,8""/>
+                                        <StackPanel Orientation=""Horizontal"" Margin=""0,0,0,5"">
+                                            <TextBlock Text=""导入策略："" FontSize=""13"" FontWeight=""SemiBold"" Foreground=""#334155"" VerticalAlignment=""Center"" Margin=""0,0,10,0""/>
+                                            <RadioButton x:Name=""RbMerge"" GroupName=""ImportMode"" Content=""增量合并（推荐：保留双方独有对话，同文件按最新时间更新）"" IsChecked=""True"" FontSize=""13"" Foreground=""#1E293B"" VerticalAlignment=""Center""/>
+                                        </StackPanel>
+                                        <RadioButton x:Name=""RbOverwrite"" GroupName=""ImportMode"" Content=""完全覆盖（先自动备份本机，再以中转站内容为准覆盖本机）"" FontSize=""13"" Foreground=""#1E293B"" Margin=""75,0,0,0""/>
+                                    </StackPanel>
+                                </Border>
 
-                        <DockPanel DockPanel.Dock=""Bottom"" LastChildFill=""False"" Margin=""0,12,0,0"">
-                            <Button x:Name=""BtnRestore"" DockPanel.Dock=""Left"" Content=""一键回退到此备份点"" Style=""{StaticResource DangerBtn}"" Margin=""0,0,10,0""/>
-                            <Button x:Name=""BtnManualBackup"" DockPanel.Dock=""Left"" Content=""手动创建备份"" Style=""{StaticResource SecondaryBtn}"" Margin=""0,0,10,0""/>
-                            <Button x:Name=""BtnDeleteBackup"" DockPanel.Dock=""Left"" Content=""删除选中备份"" Style=""{StaticResource SecondaryBtn}""/>
-                            <Button x:Name=""BtnOpenBackups"" DockPanel.Dock=""Right"" Content=""打开备份目录"" Style=""{StaticResource SecondaryBtn}""/>
-                        </DockPanel>
-
-                        <Grid>
-                            <ListBox x:Name=""LstBackups"" ItemContainerStyle=""{StaticResource BackupListItem}""
-                                     BorderBrush=""#E2E8F0"" BorderThickness=""1"" Background=""#FAFBFC"" Padding=""4""/>
-                            <TextBlock x:Name=""TxtNoBackups"" Text=""暂无本机备份点（执行导入或点击【手动创建备份】后会显示在这里）""
-                                       FontSize=""13"" Foreground=""#94A3B8"" HorizontalAlignment=""Center"" VerticalAlignment=""Center"" IsHitTestVisible=""False""/>
-                        </Grid>
-                    </DockPanel>
-                </Border>
-
-                <!-- Card 2: Detailed Log -->
-                <Border Grid.Row=""2"" Style=""{StaticResource CardStyle}"" Padding=""20,14"">
-                    <DockPanel LastChildFill=""True"">
-                        <Grid DockPanel.Dock=""Top"" Margin=""0,0,0,8"">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width=""Auto""/>
-                                <ColumnDefinition Width=""*""/>
-                                <ColumnDefinition Width=""Auto""/>
-                            </Grid.ColumnDefinitions>
-                            <StackPanel Grid.Column=""0"" Orientation=""Horizontal"" VerticalAlignment=""Center"">
-                                <Border Width=""4"" Height=""16"" CornerRadius=""2"" Background=""#64748B"" Margin=""0,0,9,0""/>
-                                <TextBlock Text=""详细运行日志"" FontSize=""15"" FontWeight=""Bold"" Foreground=""#111827"" VerticalAlignment=""Center""/>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width=""*""/>
+                                        <ColumnDefinition Width=""14""/>
+                                        <ColumnDefinition Width=""*""/>
+                                    </Grid.ColumnDefinitions>
+                                    <Button x:Name=""BtnExport"" Grid.Column=""0"" Content=""导出到中转站  (本机 → 中转站)"" Style=""{StaticResource PrimaryBlueBtn}""/>
+                                    <Button x:Name=""BtnImport"" Grid.Column=""2"" Content=""从中转站导入本机  (先自动备份 → 再导入)"" Style=""{StaticResource PrimaryGreenBtn}""/>
+                                </Grid>
                             </StackPanel>
-                            <ProgressBar x:Name=""ProgressBackup"" Grid.Column=""1"" Height=""6"" Margin=""16,0,16,0"" VerticalAlignment=""Center"" Foreground=""#2563EB"" Background=""#E2E8F0"" BorderThickness=""0""/>
-                            <StackPanel Grid.Column=""2"" Orientation=""Horizontal"">
-                                <Button x:Name=""BtnCopyLog"" Content=""复制日志"" Style=""{StaticResource SecondaryBtn}"" Height=""28"" Padding=""12,0"" FontSize=""12"" Margin=""0,0,6,0""/>
-                                <Button x:Name=""BtnClearLog"" Content=""清空"" Style=""{StaticResource SecondaryBtn}"" Height=""28"" Padding=""12,0"" FontSize=""12""/>
-                            </StackPanel>
-                        </Grid>
-                        <TextBox x:Name=""TxtFullLog"" IsReadOnly=""True"" TextWrapping=""Wrap"" VerticalScrollBarVisibility=""Auto""
-                                 Padding=""10,8"" FontFamily=""Consolas, Microsoft YaHei UI"" FontSize=""12""
-                                 Background=""#F8FAFC"" Foreground=""#334155"" BorderBrush=""#E2E8F0"" BorderThickness=""1""/>
-                    </DockPanel>
-                </Border>
-            </Grid>
+                        </Border>
 
+                        <!-- Card 3: Lightweight Status Bar -->
+                        <Border Grid.Row=""4"" Style=""{StaticResource GlassCardStyle}"" Padding=""20,12"">
+                            <DockPanel LastChildFill=""True"">
+                                <Grid DockPanel.Dock=""Top"" Margin=""0,0,0,8"">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width=""Auto""/>
+                                        <ColumnDefinition Width=""*""/>
+                                        <ColumnDefinition Width=""Auto""/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column=""0"" Orientation=""Horizontal"" VerticalAlignment=""Center"">
+                                        <Border Width=""4"" Height=""14"" CornerRadius=""2"" Background=""#64748B"" Margin=""0,0,8,0""/>
+                                        <TextBlock Text=""实时状态"" FontSize=""13.5"" FontWeight=""Bold"" Foreground=""#334155""/>
+                                    </StackPanel>
+                                    <ProgressBar x:Name=""ProgressSync"" Grid.Column=""1"" Height=""6"" Margin=""16,0,16,0"" VerticalAlignment=""Center"" Foreground=""#2563EB"" Background=""#C8CBD5E1"" BorderThickness=""0""/>
+                                    <Button x:Name=""BtnJumpLog"" Grid.Column=""2"" Content=""查看详细日志 →"" Style=""{StaticResource LinkBtn}"" VerticalAlignment=""Center""/>
+                                </Grid>
+                                <TextBox x:Name=""TxtMiniLog"" IsReadOnly=""True"" TextWrapping=""Wrap"" VerticalScrollBarVisibility=""Auto""
+                                         Padding=""10,6"" FontFamily=""Consolas, Microsoft YaHei UI"" FontSize=""12""
+                                         Background=""#B8F8FAFC"" Foreground=""#334155"" BorderBrush=""#CBD5E1"" BorderThickness=""1""/>
+                            </DockPanel>
+                        </Border>
+                    </Grid>
+
+                    <!-- TAB 2: Backup & Detailed Log Panel -->
+                    <Grid x:Name=""PanelBackup"" Visibility=""Collapsed"">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height=""*""/>
+                            <RowDefinition Height=""14""/>
+                            <RowDefinition Height=""220""/>
+                        </Grid.RowDefinitions>
+
+                        <Border Grid.Row=""0"" Style=""{StaticResource GlassCardStyle}"">
+                            <DockPanel LastChildFill=""True"">
+                                <StackPanel DockPanel.Dock=""Top"" Orientation=""Horizontal"" Margin=""0,0,0,12"">
+                                    <Border Width=""4"" Height=""16"" CornerRadius=""2"" Background=""#DC2626"" Margin=""0,0,9,0""/>
+                                    <TextBlock Text=""本机备份点列表"" FontSize=""15"" FontWeight=""Bold"" Foreground=""#0F172A"" VerticalAlignment=""Center""/>
+                                    <TextBlock Text=""导入前自动创建快照；如导入后异常，选中任意备份点即可一键回退"" FontSize=""12"" Foreground=""#64748B"" VerticalAlignment=""Center"" Margin=""12,1,0,0""/>
+                                </StackPanel>
+
+                                <DockPanel DockPanel.Dock=""Bottom"" LastChildFill=""False"" Margin=""0,12,0,0"">
+                                    <Button x:Name=""BtnRestore"" DockPanel.Dock=""Left"" Content=""一键回退到此备份点"" Style=""{StaticResource DangerBtn}"" Margin=""0,0,10,0""/>
+                                    <Button x:Name=""BtnManualBackup"" DockPanel.Dock=""Left"" Content=""手动创建备份"" Style=""{StaticResource SecondaryBtn}"" Margin=""0,0,10,0""/>
+                                    <Button x:Name=""BtnDeleteBackup"" DockPanel.Dock=""Left"" Content=""删除选中备份"" Style=""{StaticResource SecondaryBtn}""/>
+                                    <Button x:Name=""BtnOpenBackups"" DockPanel.Dock=""Right"" Content=""打开备份目录"" Style=""{StaticResource SecondaryBtn}""/>
+                                </DockPanel>
+
+                                <Grid>
+                                    <ListBox x:Name=""LstBackups"" ItemContainerStyle=""{StaticResource BackupListItem}""
+                                             BorderBrush=""#CBD5E1"" BorderThickness=""1"" Background=""#B8F8FAFC"" Padding=""4""/>
+                                    <TextBlock x:Name=""TxtNoBackups"" Text=""暂无本机备份点（执行导入或点击【手动创建备份】后会显示在这里）""
+                                               FontSize=""13"" Foreground=""#64748B"" HorizontalAlignment=""Center"" VerticalAlignment=""Center"" IsHitTestVisible=""False""/>
+                                </Grid>
+                            </DockPanel>
+                        </Border>
+
+                        <Border Grid.Row=""2"" Style=""{StaticResource GlassCardStyle}"" Padding=""20,14"">
+                            <DockPanel LastChildFill=""True"">
+                                <Grid DockPanel.Dock=""Top"" Margin=""0,0,0,8"">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width=""Auto""/>
+                                        <ColumnDefinition Width=""*""/>
+                                        <ColumnDefinition Width=""Auto""/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column=""0"" Orientation=""Horizontal"" VerticalAlignment=""Center"">
+                                        <Border Width=""4"" Height=""16"" CornerRadius=""2"" Background=""#64748B"" Margin=""0,0,9,0""/>
+                                        <TextBlock Text=""详细运行日志"" FontSize=""15"" FontWeight=""Bold"" Foreground=""#0F172A"" VerticalAlignment=""Center""/>
+                                    </StackPanel>
+                                    <ProgressBar x:Name=""ProgressBackup"" Grid.Column=""1"" Height=""6"" Margin=""16,0,16,0"" VerticalAlignment=""Center"" Foreground=""#2563EB"" Background=""#C8CBD5E1"" BorderThickness=""0""/>
+                                    <StackPanel Grid.Column=""2"" Orientation=""Horizontal"">
+                                        <Button x:Name=""BtnCopyLog"" Content=""复制日志"" Style=""{StaticResource SecondaryBtn}"" Height=""28"" Padding=""12,0"" FontSize=""12"" Margin=""0,0,6,0""/>
+                                        <Button x:Name=""BtnClearLog"" Content=""清空"" Style=""{StaticResource SecondaryBtn}"" Height=""28"" Padding=""12,0"" FontSize=""12""/>
+                                    </StackPanel>
+                                </Grid>
+                                <TextBox x:Name=""TxtFullLog"" IsReadOnly=""True"" TextWrapping=""Wrap"" VerticalScrollBarVisibility=""Auto""
+                                         Padding=""10,8"" FontFamily=""Consolas, Microsoft YaHei UI"" FontSize=""12""
+                                         Background=""#B8F8FAFC"" Foreground=""#334155"" BorderBrush=""#CBD5E1"" BorderThickness=""1""/>
+                            </DockPanel>
+                        </Border>
+                    </Grid>
+
+                </Grid>
+            </DockPanel>
         </Grid>
-    </DockPanel>
+    </Border>
 </Window>";
 
         [STAThread]
