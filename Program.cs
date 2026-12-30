@@ -883,14 +883,17 @@ namespace AntigravitySyncTool
 
                         if (relayChanges > 0 && localChanges > 0)
                         {
-                            hint = string.Format("双方均有改动（本机 +{0} / 中转站 +{1}），建议先【增量导入本机】", localChanges, relayChanges);
+                            if (stats.RelayNewer > 0)
+                                hint = string.Format("本机改动 +{0} / 中转站较新 +{1}，建议先【增量导入本机】", localChanges, relayChanges);
+                            else
+                                hint = string.Format("本机改动 +{0} / 中转站待导入 {1}，建议先【增量导入本机】", localChanges, stats.RelayOnly);
                         }
                         else if (relayChanges > 0)
                         {
                             if (!string.IsNullOrEmpty(meta.Machine) && !string.Equals(meta.Machine, Environment.MachineName, StringComparison.OrdinalIgnoreCase))
-                                hint = string.Format("中转站有来自 {0} 的新内容（+{1} 项），建议先【导入本机】", meta.Machine, relayChanges);
+                                hint = string.Format("中转站有来自 {0} 的待导入内容（{1} 项），建议先【导入本机】", meta.Machine, relayChanges);
                             else
-                                hint = string.Format("中转站有新内容（+{0} 项），建议先【导入本机】", relayChanges);
+                                hint = string.Format("中转站有待导入内容（{0} 项），建议先【导入本机】", relayChanges);
                         }
                         else if (localChanges > 0)
                         {
@@ -956,18 +959,19 @@ namespace AntigravitySyncTool
 
             if (lExists && !rExists)
             {
-                stats.LocalOnly += CountFilesRecursive(localDir);
+                stats.LocalOnly += CountFilesRecursive(localDir, true);
                 return;
             }
             if (!lExists && rExists)
             {
-                stats.RelayOnly += CountFilesRecursive(relayDir);
+                stats.RelayOnly += CountFilesRecursive(relayDir, true);
                 return;
             }
 
             foreach (string lFile in Directory.GetFiles(localDir))
             {
                 string name = System.IO.Path.GetFileName(lFile);
+                if (IsTempSyncFile(name)) continue;
                 string rFile = System.IO.Path.Combine(relayDir, name);
                 if (!File.Exists(rFile))
                     stats.LocalOnly++;
@@ -977,6 +981,7 @@ namespace AntigravitySyncTool
             foreach (string rFile in Directory.GetFiles(relayDir))
             {
                 string name = System.IO.Path.GetFileName(rFile);
+                if (IsTempSyncFile(name)) continue;
                 string lFile = System.IO.Path.Combine(localDir, name);
                 if (!File.Exists(lFile))
                     stats.RelayOnly++;
@@ -992,7 +997,7 @@ namespace AntigravitySyncTool
                 string name = System.IO.Path.GetFileName(rSub);
                 string lSub = System.IO.Path.Combine(localDir, name);
                 if (!Directory.Exists(lSub))
-                    stats.RelayOnly += CountFilesRecursive(rSub);
+                    stats.RelayOnly += CountFilesRecursive(rSub, true);
             }
         }
 
@@ -1745,9 +1750,54 @@ namespace AntigravitySyncTool
                    Math.Abs((fiSrc.LastWriteTimeUtc - fiDst.LastWriteTimeUtc).TotalSeconds) <= 2.0;
         }
 
-        private int CountFilesRecursive(string dir)
+        private bool IsTempSyncFile(string pathOrName)
         {
-            try { return Directory.GetFiles(dir, "*", SearchOption.AllDirectories).Length; } catch { return 0; }
+            if (string.IsNullOrEmpty(pathOrName)) return false;
+            return pathOrName.EndsWith(".db-wal", StringComparison.OrdinalIgnoreCase) ||
+                   pathOrName.EndsWith(".db-shm", StringComparison.OrdinalIgnoreCase) ||
+                   pathOrName.EndsWith(".db-journal", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private bool ShouldSkipTempOnSync(string filePath)
+        {
+            if (string.IsNullOrEmpty(filePath)) return false;
+            if (filePath.EndsWith(".db-shm", StringComparison.OrdinalIgnoreCase) ||
+                filePath.EndsWith(".db-journal", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (filePath.EndsWith(".db-wal", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    FileInfo fi = new FileInfo(filePath);
+                    return fi.Exists && fi.Length == 0;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+            return false;
+        }
+
+        private int CountFilesRecursive(string dir, bool ignoreTemp = false)
+        {
+            try
+            {
+                string[] files = Directory.GetFiles(dir, "*", SearchOption.AllDirectories);
+                if (!ignoreTemp) return files.Length;
+                int count = 0;
+                foreach (string f in files)
+                {
+                    if (!IsTempSyncFile(f)) count++;
+                }
+                return count;
+            }
+            catch
+            {
+                return 0;
+            }
         }
 
         private void CopyDbFiles(string srcDir, string dstDir, bool forceOverwrite, ref int copied, ref int skipped)
@@ -2156,6 +2206,7 @@ namespace AntigravitySyncTool
             EnsureDir(dstDir);
             foreach (string file in Directory.GetFiles(srcDir))
             {
+                if (ShouldSkipTempOnSync(file)) continue;
                 string fileName = System.IO.Path.GetFileName(file);
                 string destFile = System.IO.Path.Combine(dstDir, fileName);
                 bool shouldCopy = true;
@@ -2204,7 +2255,8 @@ namespace AntigravitySyncTool
                 foreach (string dstFile in Directory.GetFiles(dstDir))
                 {
                     string fileName = System.IO.Path.GetFileName(dstFile);
-                    if (!File.Exists(System.IO.Path.Combine(srcDir, fileName)))
+                    string correspondingSrc = System.IO.Path.Combine(srcDir, fileName);
+                    if (!File.Exists(correspondingSrc) || ShouldSkipTempOnSync(correspondingSrc))
                     {
                         try
                         {
@@ -2267,7 +2319,19 @@ namespace AntigravitySyncTool
         {
             string convDir = System.IO.Path.Combine(rootDir, "conversations");
             if (!Directory.Exists(convDir)) return 0;
-            try { return Directory.GetFiles(convDir).Length; } catch { return 0; }
+            try
+            {
+                int count = 0;
+                foreach (string f in Directory.GetFiles(convDir))
+                {
+                    if (!IsTempSyncFile(f)) count++;
+                }
+                return count;
+            }
+            catch
+            {
+                return 0;
+            }
         }
 
         private int CountDirectories(string dir)
@@ -2774,8 +2838,11 @@ namespace AntigravitySyncTool
                         </Grid.ColumnDefinitions>
 
                         <StackPanel Grid.Column=""0"">
-                            <StackPanel VerticalAlignment=""Center"" Margin=""0,0,0,12"">
-                                <TextBlock Text=""Antigravity 对话记录中转工具"" FontSize=""19"" FontWeight=""Bold"" Foreground=""#0F172A""/>
+                            <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"" Margin=""0,0,0,12"">
+                                <TextBlock Text=""Antigravity 对话记录中转工具"" FontSize=""19"" FontWeight=""Bold"" Foreground=""#0F172A"" VerticalAlignment=""Center""/>
+                                <Border Background=""#DBEAFE"" BorderBrush=""#BFDBFE"" BorderThickness=""1"" CornerRadius=""6"" Padding=""7,2"" Margin=""10,2,0,0"" VerticalAlignment=""Center"">
+                                    <TextBlock Text=""v1.3.2"" FontSize=""11.5"" FontWeight=""SemiBold"" Foreground=""#1D4ED8""/>
+                                </Border>
                             </StackPanel>
 
                             <!-- Prominent Deeper-Contrast Sliding Tab Bar -->
