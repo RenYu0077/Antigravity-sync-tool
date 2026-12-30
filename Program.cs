@@ -7,12 +7,14 @@ using System.Text;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Interop;
 using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using Microsoft.Win32;
 
 namespace AntigravitySyncTool
 {
@@ -151,6 +153,7 @@ namespace AntigravitySyncTool
         private readonly TextBlock _txtRelayHighlight;
         private readonly TextBlock _txtRelayCount;
         private readonly TextBlock _txtSmartHint;
+        private readonly Button _btnRefreshStatus;
 
         private readonly CheckBox _chkIncludeDb;
         private readonly CheckBox _chkExportMirror;
@@ -158,6 +161,25 @@ namespace AntigravitySyncTool
         private readonly RadioButton _rbOverwrite;
         private readonly Button _btnExport;
         private readonly Button _btnImport;
+
+        private readonly CheckBox _chkAutoExport;
+        private readonly ComboBox _cboAutoInterval;
+        private readonly TextBlock _txtAutoCountdown;
+        private readonly int[] _autoIntervals = new int[] { 5, 10, 20, 30, 45, 60, 90, 120 };
+        private int _autoRemainingSec = 0;
+        private readonly DispatcherTimer _autoTimer;
+        private bool _isLoadingConfig = false;
+
+        private readonly ToggleButton _tglAutoStart;
+        private readonly ToggleButton _tglTrayResident;
+        private readonly ToggleButton _tglShutdownAfterExport;
+        private System.Windows.Forms.NotifyIcon _notifyIcon;
+        private bool _reallyExit = false;
+        private bool _shownTrayBalloon = false;
+        private bool _startMinimized = false;
+        private bool _pauseAutoTimer = false;
+        private EventWaitHandle _showWindowEvent;
+        private volatile bool _disposing = false;
 
         private readonly ProgressBar _progressSync;
         private readonly TextBox _txtMiniLog;
@@ -167,6 +189,7 @@ namespace AntigravitySyncTool
         private string _lastSyncedId = "";
         private string _lastSyncedRelay = "";
         private int _hintVersion = 0;
+        private DateTime _lastAutoRefreshUtc = DateTime.MinValue;
 
         // Tab 2 controls
         private readonly ListBox _lstBackups;
@@ -185,9 +208,11 @@ namespace AntigravitySyncTool
         private bool _isBusy = false;
         private int _currentTab = 0;
 
-        public AppController(Window win)
+        public AppController(Window win, bool startMinimized, EventWaitHandle showWindowEvent)
         {
             _win = win;
+            _startMinimized = startMinimized;
+            _showWindowEvent = showWindowEvent;
             _localAgyDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", "antigravity");
             _toolDataDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AntigravitySyncTool");
             _configPath = System.IO.Path.Combine(_toolDataDir, "config.ini");
@@ -223,6 +248,7 @@ namespace AntigravitySyncTool
             _txtRelayHighlight = (TextBlock)_win.FindName("TxtRelayHighlight");
             _txtRelayCount = (TextBlock)_win.FindName("TxtRelayCount");
             _txtSmartHint = (TextBlock)_win.FindName("TxtSmartHint");
+            _btnRefreshStatus = (Button)_win.FindName("BtnRefreshStatus");
 
             _chkIncludeDb = (CheckBox)_win.FindName("ChkIncludeDb");
             _chkExportMirror = (CheckBox)_win.FindName("ChkExportMirror");
@@ -230,6 +256,14 @@ namespace AntigravitySyncTool
             _rbOverwrite = (RadioButton)_win.FindName("RbOverwrite");
             _btnExport = (Button)_win.FindName("BtnExport");
             _btnImport = (Button)_win.FindName("BtnImport");
+
+            _chkAutoExport = (CheckBox)_win.FindName("ChkAutoExport");
+            _cboAutoInterval = (ComboBox)_win.FindName("CboAutoInterval");
+            _txtAutoCountdown = (TextBlock)_win.FindName("TxtAutoCountdown");
+
+            _tglAutoStart = (ToggleButton)_win.FindName("TglAutoStart");
+            _tglTrayResident = (ToggleButton)_win.FindName("TglTrayResident");
+            _tglShutdownAfterExport = (ToggleButton)_win.FindName("TglShutdownAfterExport");
 
             _progressSync = (ProgressBar)_win.FindName("ProgressSync");
             _txtMiniLog = (TextBox)_win.FindName("TxtMiniLog");
@@ -251,8 +285,26 @@ namespace AntigravitySyncTool
             _txtLocalPath.Text = _localAgyDir;
 
             _win.SourceInitialized += delegate { NativeGlass.TryEnableWin11Backdrop(_win, _rootSurface); };
-            _win.Loaded += delegate { UpdateTabSlider(false); StartAmbientAnimations(); };
+            _win.Loaded += delegate {
+                UpdateTabSlider(false);
+                StartAmbientAnimations();
+                if (_startMinimized && _tglTrayResident.IsChecked == true)
+                {
+                    EnsureTrayIconVisible();
+                    _win.Hide();
+                    _win.ShowInTaskbar = true;
+                }
+            };
             _win.SizeChanged += delegate { UpdateTabSlider(false); };
+            _win.Activated += OnWindowActivated;
+            _win.Closing += OnWindowClosing;
+
+            // Populate auto-export intervals
+            foreach (int mins in _autoIntervals)
+            {
+                _cboAutoInterval.Items.Add(mins + " 分钟");
+            }
+            _cboAutoInterval.SelectedIndex = 2; // default 20 分钟
 
             // Tab switching
             _tabBtnSync.Checked += delegate { SwitchTab(0); };
@@ -264,6 +316,7 @@ namespace AntigravitySyncTool
             _btnCloseClient.Click += OnCloseClientClick;
             _btnBrowse.Click += OnBrowseRelay;
             _btnOpenRelay.Click += OnOpenRelay;
+            _btnRefreshStatus.Click += OnRefreshStatusClick;
             _txtRelayPath.LostFocus += delegate { SaveConfig(); RefreshRelayMeta(); };
 
             _chkIncludeDb.Checked += delegate { SaveConfig(); UpdateSmartHintAsync(); };
@@ -276,6 +329,17 @@ namespace AntigravitySyncTool
             _btnExport.Click += OnExportClick;
             _btnImport.Click += OnImportClick;
 
+            _chkAutoExport.Checked += delegate { if (!_isLoadingConfig) { SaveConfig(); ResetAutoExportCountdown(); Log("已开启定时导出（每 " + GetSelectedAutoIntervalMinutes() + " 分钟执行一次）。"); } };
+            _chkAutoExport.Unchecked += delegate { if (!_isLoadingConfig) { SaveConfig(); ResetAutoExportCountdown(); Log("已关闭定时导出。"); } };
+            _cboAutoInterval.SelectionChanged += delegate { if (!_isLoadingConfig) { SaveConfig(); ResetAutoExportCountdown(); } };
+
+            _tglAutoStart.Checked += OnAutoStartToggled;
+            _tglAutoStart.Unchecked += OnAutoStartToggled;
+            _tglTrayResident.Checked += delegate { if (!_isLoadingConfig) { SaveConfig(); EnsureTrayIconVisible(); Log("已开启【托盘常驻】：关闭窗口将最小化到右下角托盘。"); } };
+            _tglTrayResident.Unchecked += delegate { if (!_isLoadingConfig) { SaveConfig(); Log("已关闭【托盘常驻】：点击关闭按钮将直接退出程序。"); } };
+            _tglShutdownAfterExport.Checked += delegate { Log("已开启【收工延时关机】：下次手动导出完成后将倒计时 60 秒自动关机。"); };
+            _tglShutdownAfterExport.Unchecked += delegate { Log("已取消【收工延时关机】。"); };
+
             _btnRestore.Click += OnRestoreClick;
             _btnManualBackup.Click += OnManualBackupClick;
             _btnDeleteBackup.Click += OnDeleteBackupClick;
@@ -284,17 +348,59 @@ namespace AntigravitySyncTool
             _btnCopyLog.Click += OnCopyLogClick;
             _btnClearLog.Click += OnClearLogClick;
 
+            _isLoadingConfig = true;
             LoadConfig();
+            _tglAutoStart.IsChecked = IsAutoStartEnabled();
+            _isLoadingConfig = false;
+
+            InitTrayIcon();
+            if (_startMinimized && _tglTrayResident.IsChecked == true)
+            {
+                _win.ShowInTaskbar = false;
+                _win.WindowState = WindowState.Minimized;
+            }
+
             RefreshLocalStatus();
             RefreshRelayMeta();
+            _lastAutoRefreshUtc = DateTime.UtcNow;
             RefreshBackupList();
+            ResetAutoExportCountdown();
 
             _statusTimer = new DispatcherTimer();
             _statusTimer.Interval = TimeSpan.FromSeconds(2);
             _statusTimer.Tick += delegate { if (!_isBusy) RefreshProcessIndicatorOnly(); };
             _statusTimer.Start();
 
+            _autoTimer = new DispatcherTimer();
+            _autoTimer.Interval = TimeSpan.FromSeconds(1);
+            _autoTimer.Tick += OnAutoTimerTick;
+            _autoTimer.Start();
+
+            if (_showWindowEvent != null)
+            {
+                Thread wakeThread = new Thread((ThreadStart)delegate {
+                    while (!_disposing)
+                    {
+                        try
+                        {
+                            if (_showWindowEvent != null && _showWindowEvent.WaitOne())
+                            {
+                                if (_disposing) break;
+                                InvokeUI(delegate { ShowMainWindow(); });
+                            }
+                        }
+                        catch { break; }
+                    }
+                });
+                wakeThread.IsBackground = true;
+                wakeThread.Start();
+            }
+
             Log("工具已就绪，本机目录已自动锁定。");
+            if (_chkAutoExport.IsChecked == true)
+            {
+                Log(string.Format("定时导出已记住为开启状态（每 {0} 分钟），将在本轮倒计时结束后首次执行。", GetSelectedAutoIntervalMinutes()));
+            }
             if (string.IsNullOrEmpty(_txtRelayPath.Text.Trim()))
             {
                 Log("提示：首次使用请先点击【浏览...】选择中转站目录（OneDrive 或 U 盘目录）。");
@@ -430,6 +536,17 @@ namespace AntigravitySyncTool
                     if (key == "RelayPath") _txtRelayPath.Text = val;
                     else if (key == "IncludeDb") _chkIncludeDb.IsChecked = (val != "0");
                     else if (key == "ExportMirror") _chkExportMirror.IsChecked = (val != "0");
+                    else if (key == "AutoExportEnabled") _chkAutoExport.IsChecked = (val == "1");
+                    else if (key == "AutoExportInterval")
+                    {
+                        int mins;
+                        if (int.TryParse(val, out mins))
+                        {
+                            int foundIdx = Array.IndexOf(_autoIntervals, mins);
+                            if (foundIdx >= 0) _cboAutoInterval.SelectedIndex = foundIdx;
+                        }
+                    }
+                    else if (key == "TrayResident") _tglTrayResident.IsChecked = (val == "1");
                     else if (key == "LastSyncedId") _lastSyncedId = val;
                     else if (key == "LastSyncedRelay") _lastSyncedRelay = val;
                     else if (key == "ImportMode")
@@ -451,6 +568,9 @@ namespace AntigravitySyncTool
                 sb.AppendLine("RelayPath=" + _txtRelayPath.Text.Trim());
                 sb.AppendLine("IncludeDb=" + (_chkIncludeDb.IsChecked == true ? "1" : "0"));
                 sb.AppendLine("ExportMirror=" + (_chkExportMirror.IsChecked == true ? "1" : "0"));
+                sb.AppendLine("AutoExportEnabled=" + (_chkAutoExport.IsChecked == true ? "1" : "0"));
+                sb.AppendLine("AutoExportInterval=" + GetSelectedAutoIntervalMinutes());
+                sb.AppendLine("TrayResident=" + (_tglTrayResident.IsChecked == true ? "1" : "0"));
                 sb.AppendLine("ImportMode=" + (_rbOverwrite.IsChecked == true ? "overwrite" : "merge"));
                 sb.AppendLine("LastSyncedId=" + _lastSyncedId);
                 sb.AppendLine("LastSyncedRelay=" + _lastSyncedRelay);
@@ -530,7 +650,7 @@ namespace AntigravitySyncTool
 
         private void OnCloseClientClick(object sender, RoutedEventArgs e)
         {
-            if (_isBusy) return;
+            if (_isBusy || _pauseAutoTimer) return;
             List<string> names;
             if (!IsAntigravityRunning(out names))
             {
@@ -538,10 +658,16 @@ namespace AntigravitySyncTool
                 return;
             }
 
-            MessageBoxResult confirm = MessageBox.Show(_win,
-                "确认一键关闭正在运行的 Antigravity 客户端吗？\n检测到的进程：" + string.Join(", ", names.ToArray()) +
-                "\n\n工具会先尝试正常关闭窗口以安全保存数据，若 3 秒内未退出则强制结束进程。",
-                "确认关闭客户端", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            MessageBoxResult confirm;
+            _pauseAutoTimer = true;
+            try
+            {
+                confirm = MessageBox.Show(_win,
+                    "确认一键关闭正在运行的 Antigravity 客户端吗？\n检测到的进程：" + string.Join(", ", names.ToArray()) +
+                    "\n\n工具会先尝试正常关闭窗口以安全保存数据，若 3 秒内未退出则强制结束进程。",
+                    "确认关闭客户端", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            }
+            finally { _pauseAutoTimer = false; }
             if (confirm != MessageBoxResult.Yes) return;
 
             SetBusy(true);
@@ -637,21 +763,46 @@ namespace AntigravitySyncTool
             return "";
         }
 
-        private void RefreshRelayMeta()
+        private void OnRefreshStatusClick(object sender, RoutedEventArgs e)
+        {
+            if (_isBusy || _pauseAutoTimer) return;
+            RefreshAllStatus(true);
+        }
+
+        private void OnWindowActivated(object sender, EventArgs e)
+        {
+            TryAutoRefreshOnActivate();
+        }
+
+        private void TryAutoRefreshOnActivate()
+        {
+            if (_isBusy || _pauseAutoTimer || _disposing) return;
+            if ((DateTime.UtcNow - _lastAutoRefreshUtc).TotalSeconds < 3.0) return;
+            RefreshAllStatus(false);
+        }
+
+        private void RefreshAllStatus(bool isManual)
+        {
+            _lastAutoRefreshUtc = DateTime.UtcNow;
+            RefreshLocalStatus();
+            RefreshRelayMeta(isManual);
+        }
+
+        private void RefreshRelayMeta(bool showRefreshingState = false)
         {
             string relay = _txtRelayPath.Text.Trim();
             if (string.IsNullOrEmpty(relay))
             {
                 _bdRelayHighlight.Visibility = Visibility.Collapsed;
                 _txtRelayCount.Text = "尚未选择中转站目录（首次请点击右侧【浏览...】选择）";
-                UpdateSmartHintAsync();
+                UpdateSmartHintAsync(showRefreshingState);
                 return;
             }
             if (!Directory.Exists(relay))
             {
                 _bdRelayHighlight.Visibility = Visibility.Collapsed;
                 _txtRelayCount.Text = "目录当前不可访问或尚未创建：" + relay;
-                UpdateSmartHintAsync();
+                UpdateSmartHintAsync(showRefreshingState);
                 return;
             }
             SyncMeta meta = ReadSyncMeta(relay);
@@ -668,10 +819,10 @@ namespace AntigravitySyncTool
                 int c = CountConversations(relay);
                 _txtRelayCount.Text = string.Format("中转站目录已就绪（当前含 {0} 个对话文件，尚无导出记录）", c);
             }
-            UpdateSmartHintAsync();
+            UpdateSmartHintAsync(showRefreshingState);
         }
 
-        private void UpdateSmartHintAsync()
+        private void UpdateSmartHintAsync(bool showRefreshingState = false)
         {
             if (_txtSmartHint == null) return;
             string relay = _txtRelayPath.Text.Trim();
@@ -683,7 +834,23 @@ namespace AntigravitySyncTool
             if (string.IsNullOrEmpty(relay) || !Directory.Exists(relay))
             {
                 _txtSmartHint.Text = "请先选择有效的中转站目录";
+                if (_btnRefreshStatus != null)
+                {
+                    _btnRefreshStatus.Content = "↻ 刷新状态";
+                    _btnRefreshStatus.IsEnabled = !_isBusy;
+                    _btnRefreshStatus.ToolTip = "重新检测本机与中转站的最新状态及差异";
+                }
                 return;
+            }
+
+            if (showRefreshingState)
+            {
+                _txtSmartHint.Text = "正在对比本机与中转站...";
+                if (_btnRefreshStatus != null)
+                {
+                    _btnRefreshStatus.IsEnabled = false;
+                    _btnRefreshStatus.Content = "刷新中...";
+                }
             }
 
             RunBackground(delegate {
@@ -735,6 +902,14 @@ namespace AntigravitySyncTool
                         }
                     }
                 }
+                catch (IOException)
+                {
+                    hint = "部分文件正在同步或被占用，请稍后点击【刷新状态】重试";
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    hint = "部分文件正在同步或被占用，请稍后点击【刷新状态】重试";
+                }
                 catch
                 {
                     hint = "就绪（导出或导入前请先关闭客户端）";
@@ -744,6 +919,12 @@ namespace AntigravitySyncTool
                     if (myVersion == _hintVersion && _txtSmartHint != null)
                     {
                         _txtSmartHint.Text = hint;
+                        if (_btnRefreshStatus != null)
+                        {
+                            _btnRefreshStatus.Content = "↻ 刷新状态";
+                            _btnRefreshStatus.IsEnabled = !_isBusy;
+                            _btnRefreshStatus.ToolTip = "重新检测本机与中转站的最新状态及差异（上次检测：" + DateTime.Now.ToString("HH:mm:ss") + "）";
+                        }
                     }
                 });
             });
@@ -1118,7 +1299,7 @@ namespace AntigravitySyncTool
 
         private void OnExportClick(object sender, RoutedEventArgs e)
         {
-            if (_isBusy) return;
+            if (_isBusy || _pauseAutoTimer) return;
             if (!EnsureClientClosed()) return;
             if (!Directory.Exists(_localAgyDir))
             {
@@ -1171,12 +1352,18 @@ namespace AntigravitySyncTool
                 }
                 sbWarn.AppendLine("• 提示：如果你刚换到这台电脑准备开工，应该先点【从中转站导入本机】。");
 
-                bool forceExport = ShowDangerConfirmDialog(
-                    "防误导出警告",
-                    "⚠ 检测到中转站数据可能比本机更新！",
-                    sbWarn.ToString().TrimEnd(),
-                    "我已知晓风险，确认以本机数据强制覆盖中转站",
-                    "强制覆盖中转站");
+                bool forceExport;
+                _pauseAutoTimer = true;
+                try
+                {
+                    forceExport = ShowDangerConfirmDialog(
+                        "防误导出警告",
+                        "⚠ 检测到中转站数据可能比本机更新！",
+                        sbWarn.ToString().TrimEnd(),
+                        "我已知晓风险，确认以本机数据强制覆盖中转站",
+                        "强制覆盖中转站");
+                }
+                finally { _pauseAutoTimer = false; }
                 if (!forceExport)
                 {
                     Log("已取消导出操作（防误导出保护）。");
@@ -1198,7 +1385,7 @@ namespace AntigravitySyncTool
                         string src = System.IO.Path.Combine(_localAgyDir, sub);
                         string dst = System.IO.Path.Combine(relay, sub);
                         if (!Directory.Exists(src)) continue;
-                        SyncDirectory(src, dst, exportMirror, false, ref copied, ref skipped, ref deleted);
+                        SyncDirectory(src, dst, exportMirror, false, false, ref copied, ref skipped, ref deleted);
                     }
                     if (includeDb)
                     {
@@ -1217,9 +1404,17 @@ namespace AntigravitySyncTool
                     InvokeUI(delegate {
                         SaveConfig();
                         RefreshRelayMeta();
-                        MessageBox.Show(_win,
-                            string.Format("导出完成！\n新增/更新：{0} 个文件\n删除多余：{1} 个文件\n跳过未变化：{2} 个文件（OneDrive 无需重复上传）\n中转站当前对话数：{3}\n\n若使用 OneDrive，请等待同步图标变为绿色对勾后再切换电脑。", copied, deleted, skipped, convCount),
-                            "导出成功", MessageBoxButton.OK, MessageBoxImage.Information);
+                        ResetAutoExportCountdown();
+                        if (_tglShutdownAfterExport.IsChecked == true)
+                        {
+                            ShowShutdownCountdownDialog(60, copied, deleted, skipped);
+                        }
+                        else
+                        {
+                            MessageBox.Show(_win,
+                                string.Format("导出完成！\n新增/更新：{0} 个文件\n删除多余：{1} 个文件\n跳过未变化：{2} 个文件（OneDrive 无需重复上传）\n中转站当前对话数：{3}\n\n若使用 OneDrive，请等待同步图标变为绿色对勾后再切换电脑。", copied, deleted, skipped, convCount),
+                                "导出成功", MessageBoxButton.OK, MessageBoxImage.Information);
+                        }
                     });
                 }
                 catch (Exception ex)
@@ -1236,7 +1431,7 @@ namespace AntigravitySyncTool
 
         private void OnImportClick(object sender, RoutedEventArgs e)
         {
-            if (_isBusy) return;
+            if (_isBusy || _pauseAutoTimer) return;
             if (!EnsureClientClosed()) return;
             string relay;
             if (!ValidateRelayPath(out relay, true)) return;
@@ -1253,63 +1448,68 @@ namespace AntigravitySyncTool
             bool relayAlreadySynced = hasRelayMeta && isSameRelay && string.Equals(_lastSyncedId, relayKey, StringComparison.Ordinal);
 
             SyncDiffStats statsPre = CompareDirectories(_localAgyDir, relay, includeDb);
-            if (overwrite && (relayAlreadySynced || statsPre.LocalNewer > 0 || statsPre.LocalOnly > 0))
+            _pauseAutoTimer = true;
+            try
             {
-                StringBuilder sbWarn = new StringBuilder();
-                if (relayAlreadySynced)
+                if (overwrite && (relayAlreadySynced || statsPre.LocalNewer > 0 || statsPre.LocalOnly > 0))
                 {
-                    sbWarn.AppendLine("• 中转站数据已是本机上次同步过的版本，你可能是想点【导出到中转站】！");
-                }
-                if (statsPre.LocalNewer > 0)
-                {
-                    sbWarn.AppendLine(string.Format("• 将用中转站旧文件覆盖本机 {0} 个更新的文件", statsPre.LocalNewer));
-                }
-                if (statsPre.LocalOnly > 0)
-                {
-                    sbWarn.AppendLine(string.Format("• 将删除本机中 {0} 个中转站没有的新文件", statsPre.LocalOnly));
-                }
-                sbWarn.AppendLine("• （如确认继续，导入前仍会自动为你创建一份本机备份点）");
+                    StringBuilder sbWarn = new StringBuilder();
+                    if (relayAlreadySynced)
+                    {
+                        sbWarn.AppendLine("• 中转站数据已是本机上次同步过的版本，你可能是想点【导出到中转站】！");
+                    }
+                    if (statsPre.LocalNewer > 0)
+                    {
+                        sbWarn.AppendLine(string.Format("• 将用中转站旧文件覆盖本机 {0} 个更新的文件", statsPre.LocalNewer));
+                    }
+                    if (statsPre.LocalOnly > 0)
+                    {
+                        sbWarn.AppendLine(string.Format("• 将删除本机中 {0} 个中转站没有的新文件", statsPre.LocalOnly));
+                    }
+                    sbWarn.AppendLine("• （如确认继续，导入前仍会自动为你创建一份本机备份点）");
 
-                bool forceImport = ShowDangerConfirmDialog(
-                    "防误导入警告",
-                    "⚠ 检测到本机数据比中转站更新（防误导入）！",
-                    sbWarn.ToString().TrimEnd(),
-                    "我已知晓风险，确认仍要以中转站覆盖本机",
-                    "仍要强制导入");
-                if (!forceImport)
-                {
-                    Log("已取消导入操作（防误导入保护）。");
-                    return;
+                    bool forceImport = ShowDangerConfirmDialog(
+                        "防误导入警告",
+                        "⚠ 检测到本机数据比中转站更新（防误导入）！",
+                        sbWarn.ToString().TrimEnd(),
+                        "我已知晓风险，确认仍要以中转站覆盖本机",
+                        "仍要强制导入");
+                    if (!forceImport)
+                    {
+                        Log("已取消导入操作（防误导入保护）。");
+                        return;
+                    }
                 }
-            }
-            else if (!overwrite && statsPre.RelayNewer == 0 && statsPre.RelayOnly == 0 && (statsPre.LocalNewer > 0 || statsPre.LocalOnly > 0 || relayAlreadySynced))
-            {
-                StringBuilder sbWarn = new StringBuilder();
-                sbWarn.AppendLine("• 中转站里没有比本机更新的文件（不会改写你现有的新对话）。");
-                if (statsPre.LocalNewer > 0 || statsPre.LocalOnly > 0)
+                else if (!overwrite && statsPre.RelayNewer == 0 && statsPre.RelayOnly == 0 && (statsPre.LocalNewer > 0 || statsPre.LocalOnly > 0 || relayAlreadySynced))
                 {
-                    sbWarn.AppendLine(string.Format("• 检测到本机有 {0} 个更新或新增的文件，你是不是想点【导出到中转站】？", statsPre.LocalNewer + statsPre.LocalOnly));
-                }
+                    StringBuilder sbWarn = new StringBuilder();
+                    sbWarn.AppendLine("• 中转站里没有比本机更新的文件（不会改写你现有的新对话）。");
+                    if (statsPre.LocalNewer > 0 || statsPre.LocalOnly > 0)
+                    {
+                        sbWarn.AppendLine(string.Format("• 检测到本机有 {0} 个更新或新增的文件，你是不是想点【导出到中转站】？", statsPre.LocalNewer + statsPre.LocalOnly));
+                    }
 
-                bool forceImport = ShowDangerConfirmDialog(
-                    "导入方向提醒",
-                    "⚠ 中转站没有比本机更新的内容",
-                    sbWarn.ToString().TrimEnd(),
-                    "我确认仍要执行一次增量导入",
-                    "仍要导入");
-                if (!forceImport)
+                    bool forceImport = ShowDangerConfirmDialog(
+                        "导入方向提醒",
+                        "⚠ 中转站没有比本机更新的内容",
+                        sbWarn.ToString().TrimEnd(),
+                        "我确认仍要执行一次增量导入",
+                        "仍要导入");
+                    if (!forceImport)
+                    {
+                        Log("已取消导入操作（方向提醒）。");
+                        return;
+                    }
+                }
+                else
                 {
-                    Log("已取消导入操作（方向提醒）。");
-                    return;
+                    MessageBoxResult confirm = MessageBox.Show(_win,
+                        "即将执行【从中转站导入本机】。\n模式：" + modeText + "\n\n工具会先自动创建本机备份点，导入后如有异常可随时在【备份回退与日志】页一键回退。\n是否继续？",
+                        "确认导入", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                    if (confirm != MessageBoxResult.Yes) return;
                 }
             }
-            else
-            {
-                MessageBoxResult confirm = MessageBox.Show(_win,
-                    "即将执行【从中转站导入本机】。\n模式：" + modeText + "\n\n工具会先自动创建本机备份点，导入后如有异常可随时在【备份回退与日志】页一键回退。\n是否继续？",
-                    "确认导入", MessageBoxButton.YesNo, MessageBoxImage.Question);
-                if (confirm != MessageBoxResult.Yes) return;
-            }
+            finally { _pauseAutoTimer = false; }
 
             SetBusy(true);
             RunBackground(delegate {
@@ -1329,7 +1529,7 @@ namespace AntigravitySyncTool
                         string src = System.IO.Path.Combine(relay, sub);
                         string dst = System.IO.Path.Combine(_localAgyDir, sub);
                         if (!Directory.Exists(src)) continue;
-                        SyncDirectory(src, dst, overwrite, false, ref copied, ref skipped, ref deleted);
+                        SyncDirectory(src, dst, overwrite, false, false, ref copied, ref skipped, ref deleted);
                     }
 
                     if (includeDb)
@@ -1351,6 +1551,7 @@ namespace AntigravitySyncTool
                         RefreshBackupList();
                         RefreshLocalStatus();
                         RefreshRelayMeta();
+                        ResetAutoExportCountdown();
                         MessageBox.Show(_win,
                             string.Format("导入完成！\n新增/更新：{0} 个文件\n删除多余：{1} 个文件\n跳过未变化：{2} 个文件\n\n导入前已自动创建备份点，若打开 Antigravity 发现任何异常，可切换到【备份回退与日志】页一键退回。", copied, deleted, skipped),
                             "导入成功", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -1370,7 +1571,7 @@ namespace AntigravitySyncTool
 
         private void OnManualBackupClick(object sender, RoutedEventArgs e)
         {
-            if (_isBusy) return;
+            if (_isBusy || _pauseAutoTimer) return;
             if (!EnsureClientClosed()) return;
             if (!Directory.Exists(_localAgyDir))
             {
@@ -1403,7 +1604,7 @@ namespace AntigravitySyncTool
 
         private void OnRestoreClick(object sender, RoutedEventArgs e)
         {
-            if (_isBusy) return;
+            if (_isBusy || _pauseAutoTimer) return;
             if (!EnsureClientClosed()) return;
             BackupItem selected = _lstBackups.SelectedItem as BackupItem;
             if (selected == null)
@@ -1412,10 +1613,16 @@ namespace AntigravitySyncTool
                 return;
             }
 
-            MessageBoxResult confirm = MessageBox.Show(_win,
-                string.Format("确认将本机对话记录回退到以下备份点吗？\n\n时间：{0}\n类型：{1}\n对话数：{2}\n\n（回退前工具还会自动再保存一份【回退前自动备份】，防止误操作）",
-                    selected.DisplayTime, selected.Reason, selected.ConvCount),
-                "确认一键回退", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+            MessageBoxResult confirm;
+            _pauseAutoTimer = true;
+            try
+            {
+                confirm = MessageBox.Show(_win,
+                    string.Format("确认将本机对话记录回退到以下备份点吗？\n\n时间：{0}\n类型：{1}\n对话数：{2}\n\n（回退前工具还会自动再保存一份【回退前自动备份】，防止误操作）",
+                        selected.DisplayTime, selected.Reason, selected.ConvCount),
+                    "确认一键回退", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+            }
+            finally { _pauseAutoTimer = false; }
             if (confirm != MessageBoxResult.Yes) return;
 
             SetBusy(true);
@@ -1437,7 +1644,7 @@ namespace AntigravitySyncTool
                         string dst = System.IO.Path.Combine(_localAgyDir, sub);
                         if (Directory.Exists(src))
                         {
-                            SyncDirectory(src, dst, true, false, ref copied, ref skipped, ref deleted);
+                            SyncDirectory(src, dst, true, false, false, ref copied, ref skipped, ref deleted);
                         }
                     }
 
@@ -1453,6 +1660,7 @@ namespace AntigravitySyncTool
                         RefreshBackupList();
                         RefreshLocalStatus();
                         UpdateSmartHintAsync();
+                        ResetAutoExportCountdown();
                         MessageBox.Show(_win, "已成功回退到所选备份点！现在可以重新打开 Antigravity 查看。", "回退成功", MessageBoxButton.OK, MessageBoxImage.Information);
                     });
                 }
@@ -1470,7 +1678,7 @@ namespace AntigravitySyncTool
 
         private void OnDeleteBackupClick(object sender, RoutedEventArgs e)
         {
-            if (_isBusy) return;
+            if (_isBusy || _pauseAutoTimer) return;
             BackupItem selected = _lstBackups.SelectedItem as BackupItem;
             if (selected == null)
             {
@@ -1514,7 +1722,7 @@ namespace AntigravitySyncTool
             {
                 string src = System.IO.Path.Combine(_localAgyDir, sub);
                 if (!Directory.Exists(src)) continue;
-                SyncDirectory(src, System.IO.Path.Combine(folder, sub), false, true, ref copied, ref skipped, ref dummyDeleted);
+                SyncDirectory(src, System.IO.Path.Combine(folder, sub), false, true, false, ref copied, ref skipped, ref dummyDeleted);
             }
             bool hasDb = File.Exists(System.IO.Path.Combine(_localAgyDir, "conversation_summaries.db"));
             if (hasDb)
@@ -1571,7 +1779,379 @@ namespace AntigravitySyncTool
             }
         }
 
-        private void SyncDirectory(string srcDir, string dstDir, bool mirrorMode, bool forceOverwrite, ref int copied, ref int skipped, ref int deleted)
+        private void CopyFileReadShared(string srcFile, string dstFile)
+        {
+            byte[] buffer = new byte[81920];
+            DateTime lastWriteUtc = File.GetLastWriteTimeUtc(srcFile);
+            using (FileStream fsIn = new FileStream(srcFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (FileStream fsOut = new FileStream(dstFile, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                int read;
+                while ((read = fsIn.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    fsOut.Write(buffer, 0, read);
+                }
+            }
+            try { File.SetLastWriteTimeUtc(dstFile, lastWriteUtc); } catch { }
+        }
+
+        private int GetSelectedAutoIntervalMinutes()
+        {
+            int idx = _cboAutoInterval.SelectedIndex;
+            if (idx < 0 || idx >= _autoIntervals.Length) return 20;
+            return _autoIntervals[idx];
+        }
+
+        private void ResetAutoExportCountdown()
+        {
+            if (_chkAutoExport.IsChecked == true)
+            {
+                _autoRemainingSec = GetSelectedAutoIntervalMinutes() * 60;
+                UpdateAutoCountdownLabel();
+            }
+            else
+            {
+                _autoRemainingSec = 0;
+                _txtAutoCountdown.Text = "";
+            }
+        }
+
+        private void UpdateAutoCountdownLabel()
+        {
+            if (_autoRemainingSec < 0) _autoRemainingSec = 0;
+            int mins = _autoRemainingSec / 60;
+            int secs = _autoRemainingSec % 60;
+            _txtAutoCountdown.Text = string.Format("{0:D2}:{1:D2}", mins, secs);
+            _txtAutoCountdown.Foreground = BrushFromHex("#2563EB");
+        }
+
+        private void OnAutoTimerTick(object sender, EventArgs e)
+        {
+            if (_chkAutoExport.IsChecked != true)
+            {
+                if (!string.IsNullOrEmpty(_txtAutoCountdown.Text)) _txtAutoCountdown.Text = "";
+                return;
+            }
+            if (_isBusy || _pauseAutoTimer) return;
+
+            _autoRemainingSec--;
+            if (_autoRemainingSec <= 0)
+            {
+                _autoRemainingSec = GetSelectedAutoIntervalMinutes() * 60;
+                RunScheduledAutoExport();
+            }
+            else
+            {
+                UpdateAutoCountdownLabel();
+            }
+        }
+
+        private void RunScheduledAutoExport()
+        {
+            string relay = _txtRelayPath.Text.Trim();
+            if (string.IsNullOrEmpty(relay) || !Directory.Exists(relay))
+            {
+                Log("[定时导出跳过] 中转站目录未设置或不可访问。");
+                return;
+            }
+
+            bool exportMirror = (_chkExportMirror.IsChecked == true);
+            bool includeDb = (_chkIncludeDb.IsChecked == true);
+            SetBusy(true);
+            RunBackground(delegate {
+                try
+                {
+                    List<string> runningNames;
+                    bool clientRunning = IsAntigravityRunning(out runningNames);
+                    SyncDiffStats stats = CompareDirectories(_localAgyDir, relay, includeDb && !clientRunning);
+
+                    if (stats.RelayNewer > 0 || stats.RelayOnly > 0)
+                    {
+                        Log(string.Format("[定时导出已拦截] 中转站有更新或独有文件（更新 {0} / 独有 {1}），为防旧覆盖新已跳过本次自动导出！", stats.RelayNewer, stats.RelayOnly));
+                        InvokeUI(delegate {
+                            _txtAutoCountdown.Text = "已拦截";
+                            _txtAutoCountdown.Foreground = BrushFromHex("#B91C1C");
+                            UpdateSmartHintAsync();
+                        });
+                        return;
+                    }
+
+                    if (stats.LocalNewer == 0 && stats.LocalOnly == 0)
+                    {
+                        Log("[定时导出] 本机与中转站无差异，跳过本次写入。");
+                        return;
+                    }
+
+                    int copied = 0;
+                    int skipped = 0;
+                    int deleted = 0;
+                    foreach (string sub in _syncSubDirs)
+                    {
+                        string src = System.IO.Path.Combine(_localAgyDir, sub);
+                        string dst = System.IO.Path.Combine(relay, sub);
+                        if (!Directory.Exists(src)) continue;
+                        SyncDirectory(src, dst, exportMirror, false, true, ref copied, ref skipped, ref deleted);
+                    }
+                    if (includeDb && !clientRunning)
+                    {
+                        CopyDbFiles(_localAgyDir, relay, false, ref copied, ref skipped);
+                    }
+
+                    int convCount = CountConversations(relay);
+                    string syncId = DateTime.Now.ToString("yyyyMMdd_HHmmss") + "_" + Environment.MachineName;
+                    string meta = string.Format("ExportTime={0}\r\nMachine={1}\r\nConvCount={2}\r\nSyncId={3}\r\n",
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), Environment.MachineName, convCount, syncId);
+                    File.WriteAllText(System.IO.Path.Combine(relay, "sync_meta.txt"), meta, Encoding.UTF8);
+                    _lastSyncedId = syncId;
+                    _lastSyncedRelay = relay;
+
+                    string dbNote = (includeDb && clientRunning) ? "（客户端运行中，索引 DB 待关闭后补同步）" : "";
+                    Log(string.Format("[定时导出完成] 新增/更新 {0} 个，删除多余 {1} 个，跳过 {2} 个{3}", copied, deleted, skipped, dbNote));
+                    InvokeUI(delegate {
+                        SaveConfig();
+                        RefreshRelayMeta();
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Log("[定时导出错误] " + ex.Message);
+                }
+                finally
+                {
+                    InvokeUI(delegate { SetBusy(false); });
+                }
+            });
+        }
+
+        private bool IsAutoStartEnabled()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", false))
+                {
+                    if (key == null) return false;
+                    object val = key.GetValue("AntigravitySyncTool");
+                    return val != null && !string.IsNullOrEmpty(val.ToString());
+                }
+            }
+            catch { return false; }
+        }
+
+        private void OnAutoStartToggled(object sender, RoutedEventArgs e)
+        {
+            if (_isLoadingConfig) return;
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
+                {
+                    if (key == null) return;
+                    if (_tglAutoStart.IsChecked == true)
+                    {
+                        string exePath = Process.GetCurrentProcess().MainModule.FileName;
+                        key.SetValue("AntigravitySyncTool", "\"" + exePath + "\" --minimized");
+                        Log("已开启【开机自启动】（开机将自动静默启动）。");
+                    }
+                    else
+                    {
+                        key.DeleteValue("AntigravitySyncTool", false);
+                        Log("已关闭【开机自启动】。");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("[错误] 设置开机自启动失败：" + ex.Message);
+            }
+        }
+
+        private void InitTrayIcon()
+        {
+            try
+            {
+                _notifyIcon = new System.Windows.Forms.NotifyIcon();
+                string exePath = Process.GetCurrentProcess().MainModule.FileName;
+                System.Drawing.Icon ico = System.Drawing.Icon.ExtractAssociatedIcon(exePath);
+                if (ico != null) _notifyIcon.Icon = ico;
+                _notifyIcon.Text = "Antigravity 对话中转工具";
+
+                System.Windows.Forms.ContextMenu menu = new System.Windows.Forms.ContextMenu();
+                menu.MenuItems.Add("显示主窗口", delegate { InvokeUI(delegate { ShowMainWindow(); }); });
+                menu.MenuItems.Add("-");
+                menu.MenuItems.Add("退出程序", delegate { InvokeUI(delegate { _reallyExit = true; _win.Close(); }); });
+                _notifyIcon.ContextMenu = menu;
+                _notifyIcon.DoubleClick += delegate { InvokeUI(delegate { ShowMainWindow(); }); };
+            }
+            catch { }
+        }
+
+        private void EnsureTrayIconVisible()
+        {
+            if (_notifyIcon != null) _notifyIcon.Visible = true;
+        }
+
+        private void ShowMainWindow()
+        {
+            _win.ShowInTaskbar = true;
+            _win.Show();
+            if (_win.WindowState == WindowState.Minimized)
+                _win.WindowState = WindowState.Normal;
+            _win.Activate();
+            TryAutoRefreshOnActivate();
+        }
+
+        private void OnWindowClosing(object sender, System.ComponentModel.CancelEventArgs e)
+        {
+            if (!_reallyExit && _tglTrayResident.IsChecked == true && _notifyIcon != null)
+            {
+                e.Cancel = true;
+                _win.Hide();
+                EnsureTrayIconVisible();
+                if (!_shownTrayBalloon)
+                {
+                    _shownTrayBalloon = true;
+                    try { _notifyIcon.ShowBalloonTip(2500, "Antigravity 对话中转工具", "已最小化到系统托盘，定时导出将在后台继续运行。", System.Windows.Forms.ToolTipIcon.Info); } catch { }
+                }
+                return;
+            }
+            _disposing = true;
+            if (_showWindowEvent != null)
+            {
+                try { _showWindowEvent.Set(); _showWindowEvent.Dispose(); } catch { }
+                _showWindowEvent = null;
+            }
+            if (_notifyIcon != null)
+            {
+                try { _notifyIcon.Visible = false; _notifyIcon.Dispose(); } catch { }
+                _notifyIcon = null;
+            }
+        }
+
+        private void ShowShutdownCountdownDialog(int seconds, int copied, int deleted, int skipped)
+        {
+            Window dlg = new Window();
+            dlg.Title = "收工延时自动关机";
+            dlg.Owner = _win;
+            dlg.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            dlg.Width = 460;
+            dlg.SizeToContent = SizeToContent.Height;
+            dlg.ResizeMode = ResizeMode.NoResize;
+            dlg.ShowInTaskbar = true;
+            dlg.Background = Brushes.White;
+            dlg.FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI");
+
+            int left = seconds;
+            bool shouldShutdown = false;
+
+            DockPanel root = new DockPanel();
+            Border hdr = new Border();
+            hdr.Background = BrushFromHex("#FFF1F2");
+            hdr.BorderBrush = BrushFromHex("#FECACA");
+            hdr.BorderThickness = new Thickness(0, 0, 0, 1);
+            hdr.Padding = new Thickness(22, 14, 22, 14);
+            TextBlock tbTitle = new TextBlock();
+            tbTitle.Text = "导出完成 · 等待 OneDrive 同步后自动关机";
+            tbTitle.FontSize = 14.5;
+            tbTitle.FontWeight = FontWeights.Bold;
+            tbTitle.Foreground = BrushFromHex("#B91C1C");
+            hdr.Child = tbTitle;
+            DockPanel.SetDock(hdr, Dock.Top);
+            root.Children.Add(hdr);
+
+            StackPanel body = new StackPanel();
+            body.Margin = new Thickness(22, 16, 22, 18);
+
+            TextBlock tbStats = new TextBlock();
+            tbStats.Text = string.Format("新增/更新：{0} 个  |  删除多余：{1} 个  |  跳过：{2} 个", copied, deleted, skipped);
+            tbStats.FontSize = 12.5;
+            tbStats.Foreground = BrushFromHex("#475569");
+            body.Children.Add(tbStats);
+
+            TextBlock tbCount = new TextBlock();
+            tbCount.Text = string.Format("将在 {0} 秒后自动关闭电脑...", left);
+            tbCount.FontSize = 18;
+            tbCount.FontWeight = FontWeights.Bold;
+            tbCount.Foreground = BrushFromHex("#0F172A");
+            tbCount.Margin = new Thickness(0, 12, 0, 6);
+            body.Children.Add(tbCount);
+
+            TextBlock tbTip = new TextBlock();
+            tbTip.Text = "如已看到 OneDrive 同步完成，可点击【立即关机】；如需继续使用请点击【取消关机】。";
+            tbTip.FontSize = 12;
+            tbTip.Foreground = BrushFromHex("#64748B");
+            tbTip.TextWrapping = TextWrapping.Wrap;
+            body.Children.Add(tbTip);
+
+            StackPanel row = new StackPanel();
+            row.Orientation = Orientation.Horizontal;
+            row.HorizontalAlignment = HorizontalAlignment.Right;
+            row.Margin = new Thickness(0, 18, 0, 0);
+
+            DispatcherTimer t = new DispatcherTimer();
+            t.Interval = TimeSpan.FromSeconds(1);
+
+            Button btnCancel = new Button();
+            btnCancel.Content = "取消关机";
+            btnCancel.IsDefault = true;
+            btnCancel.IsCancel = true;
+            btnCancel.Height = 34;
+            btnCancel.Padding = new Thickness(18, 0, 18, 0);
+            btnCancel.Margin = new Thickness(0, 0, 10, 0);
+            btnCancel.FontSize = 12.5;
+            btnCancel.FontWeight = FontWeights.SemiBold;
+            btnCancel.Background = BrushFromHex("#F1F5F9");
+            btnCancel.BorderBrush = BrushFromHex("#CBD5E1");
+            btnCancel.Foreground = BrushFromHex("#1E293B");
+            btnCancel.Cursor = System.Windows.Input.Cursors.Hand;
+            btnCancel.Click += delegate { t.Stop(); shouldShutdown = false; dlg.Close(); };
+            row.Children.Add(btnCancel);
+
+            Button btnNow = new Button();
+            btnNow.Content = "立即关机";
+            btnNow.Height = 34;
+            btnNow.Padding = new Thickness(18, 0, 18, 0);
+            btnNow.FontSize = 12.5;
+            btnNow.FontWeight = FontWeights.Bold;
+            btnNow.Background = BrushFromHex("#DC2626");
+            btnNow.BorderBrush = BrushFromHex("#DC2626");
+            btnNow.Foreground = Brushes.White;
+            btnNow.Cursor = System.Windows.Input.Cursors.Hand;
+            btnNow.Click += delegate { t.Stop(); shouldShutdown = true; dlg.Close(); };
+            row.Children.Add(btnNow);
+
+            t.Tick += delegate {
+                left--;
+                if (left <= 0)
+                {
+                    t.Stop();
+                    shouldShutdown = true;
+                    dlg.Close();
+                }
+                else
+                {
+                    tbCount.Text = string.Format("将在 {0} 秒后自动关闭电脑...", left);
+                }
+            };
+            dlg.Closed += delegate { t.Stop(); };
+            t.Start();
+
+            body.Children.Add(row);
+            root.Children.Add(body);
+            dlg.Content = root;
+            dlg.ShowDialog();
+
+            if (shouldShutdown)
+            {
+                Log("正在执行收工自动关机...");
+                try { Process.Start("shutdown", "/s /t 0"); } catch (Exception ex) { Log("[错误] 自动关机失败：" + ex.Message); }
+            }
+            else
+            {
+                _tglShutdownAfterExport.IsChecked = false;
+                Log("已取消收工自动关机。");
+            }
+        }
+
+        private void SyncDirectory(string srcDir, string dstDir, bool mirrorMode, bool forceOverwrite, bool hotReadShared, ref int copied, ref int skipped, ref int deleted)
         {
             EnsureDir(dstDir);
             foreach (string file in Directory.GetFiles(srcDir))
@@ -1602,8 +2182,16 @@ namespace AntigravitySyncTool
                 }
                 if (shouldCopy)
                 {
-                    File.Copy(file, destFile, true);
-                    copied++;
+                    if (hotReadShared)
+                    {
+                        try { CopyFileReadShared(file, destFile); copied++; }
+                        catch { skipped++; }
+                    }
+                    else
+                    {
+                        File.Copy(file, destFile, true);
+                        copied++;
+                    }
                 }
                 else
                 {
@@ -1618,9 +2206,16 @@ namespace AntigravitySyncTool
                     string fileName = System.IO.Path.GetFileName(dstFile);
                     if (!File.Exists(System.IO.Path.Combine(srcDir, fileName)))
                     {
-                        File.SetAttributes(dstFile, FileAttributes.Normal);
-                        File.Delete(dstFile);
-                        deleted++;
+                        try
+                        {
+                            File.SetAttributes(dstFile, FileAttributes.Normal);
+                            File.Delete(dstFile);
+                            deleted++;
+                        }
+                        catch
+                        {
+                            if (!hotReadShared) throw;
+                        }
                     }
                 }
             }
@@ -1628,7 +2223,7 @@ namespace AntigravitySyncTool
             foreach (string sub in Directory.GetDirectories(srcDir))
             {
                 string name = System.IO.Path.GetFileName(sub);
-                SyncDirectory(sub, System.IO.Path.Combine(dstDir, name), mirrorMode, forceOverwrite, ref copied, ref skipped, ref deleted);
+                SyncDirectory(sub, System.IO.Path.Combine(dstDir, name), mirrorMode, forceOverwrite, hotReadShared, ref copied, ref skipped, ref deleted);
             }
 
             if (mirrorMode)
@@ -1638,10 +2233,17 @@ namespace AntigravitySyncTool
                     string name = System.IO.Path.GetFileName(dstSub);
                     if (!Directory.Exists(System.IO.Path.Combine(srcDir, name)))
                     {
-                        int count = CountFilesRecursive(dstSub);
-                        deleted += (count > 0 ? count : 1);
-                        ClearDirectory(dstSub);
-                        Directory.Delete(dstSub, false);
+                        try
+                        {
+                            int count = CountFilesRecursive(dstSub);
+                            deleted += (count > 0 ? count : 1);
+                            ClearDirectory(dstSub);
+                            Directory.Delete(dstSub, false);
+                        }
+                        catch
+                        {
+                            if (!hotReadShared) throw;
+                        }
                     }
                 }
             }
@@ -1688,6 +2290,7 @@ namespace AntigravitySyncTool
             _btnManualBackup.IsEnabled = !busy;
             _btnDeleteBackup.IsEnabled = !busy;
             _btnBrowse.IsEnabled = !busy;
+            if (_btnRefreshStatus != null) _btnRefreshStatus.IsEnabled = !busy;
             _chkIncludeDb.IsEnabled = !busy;
             _chkExportMirror.IsEnabled = !busy;
             _rbMerge.IsEnabled = !busy;
@@ -1741,7 +2344,7 @@ namespace AntigravitySyncTool
 <Window xmlns=""http://schemas.microsoft.com/winfx/2006/xaml/presentation""
         xmlns:x=""http://schemas.microsoft.com/winfx/2006/xaml""
         Title=""Antigravity 对话中转工具""
-        Width=""860"" Height=""770"" MinWidth=""780"" MinHeight=""710""
+        Width=""860"" Height=""790"" MinWidth=""780"" MinHeight=""730""
         WindowStartupLocation=""CenterScreen""
         Background=""#EEF3F9""
         FontFamily=""Microsoft YaHei UI, Segoe UI""
@@ -1870,6 +2473,138 @@ namespace AntigravitySyncTool
             <Setter Property=""Background"" Value=""#E8FFFFFF""/>
             <Setter Property=""BorderBrush"" Value=""#CBD5E1""/>
             <Setter Property=""Foreground"" Value=""#1E293B""/>
+        </Style>
+
+        <Style x:Key=""PillToggleBtn"" TargetType=""ToggleButton"">
+            <Setter Property=""FocusVisualStyle"" Value=""{x:Null}""/>
+            <Setter Property=""Height"" Value=""26""/>
+            <Setter Property=""FontSize"" Value=""12.5""/>
+            <Setter Property=""FontWeight"" Value=""Medium""/>
+            <Setter Property=""Foreground"" Value=""#334155""/>
+            <Setter Property=""Cursor"" Value=""Hand""/>
+            <Setter Property=""Template"">
+                <Setter.Value>
+                    <ControlTemplate TargetType=""ToggleButton"">
+                        <Border Background=""Transparent"" Padding=""4,0"">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width=""*""/>
+                                    <ColumnDefinition Width=""Auto""/>
+                                </Grid.ColumnDefinitions>
+                                <ContentPresenter Grid.Column=""0"" VerticalAlignment=""Center"" HorizontalAlignment=""Left""/>
+                                <Border x:Name=""track"" Grid.Column=""1"" Width=""38"" Height=""20"" CornerRadius=""10"" Background=""#CBD5E1"" VerticalAlignment=""Center"" Margin=""10,0,0,0"">
+                                    <Ellipse x:Name=""thumb"" Width=""14"" Height=""14"" Fill=""#FFFFFF"" HorizontalAlignment=""Left"" VerticalAlignment=""Center"" Margin=""3,0,0,0"">
+                                        <Ellipse.RenderTransform>
+                                            <TranslateTransform x:Name=""thumbTx"" X=""0""/>
+                                        </Ellipse.RenderTransform>
+                                        <Ellipse.Effect>
+                                            <DropShadowEffect BlurRadius=""4"" ShadowDepth=""1"" Direction=""270"" Color=""#0F172A"" Opacity=""0.22""/>
+                                        </Ellipse.Effect>
+                                    </Ellipse>
+                                </Border>
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property=""IsMouseOver"" Value=""True"">
+                                <Setter Property=""Foreground"" Value=""#0F172A""/>
+                            </Trigger>
+                            <Trigger Property=""IsChecked"" Value=""True"">
+                                <Setter TargetName=""track"" Property=""Background"" Value=""#2563EB""/>
+                                <Setter Property=""Foreground"" Value=""#0F172A""/>
+                                <Setter Property=""FontWeight"" Value=""SemiBold""/>
+                            </Trigger>
+                            <EventTrigger RoutedEvent=""ToggleButton.Checked"">
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName=""thumbTx"" Storyboard.TargetProperty=""X"" To=""18"" Duration=""0:0:0.16"">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode=""EaseOut""/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </EventTrigger>
+                            <EventTrigger RoutedEvent=""ToggleButton.Unchecked"">
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName=""thumbTx"" Storyboard.TargetProperty=""X"" To=""0"" Duration=""0:0:0.16"">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode=""EaseOut""/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </EventTrigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key=""PillShutdownBtn"" TargetType=""ToggleButton"">
+            <Setter Property=""FocusVisualStyle"" Value=""{x:Null}""/>
+            <Setter Property=""Height"" Value=""26""/>
+            <Setter Property=""FontSize"" Value=""12.5""/>
+            <Setter Property=""FontWeight"" Value=""Medium""/>
+            <Setter Property=""Foreground"" Value=""#334155""/>
+            <Setter Property=""Cursor"" Value=""Hand""/>
+            <Setter Property=""Template"">
+                <Setter.Value>
+                    <ControlTemplate TargetType=""ToggleButton"">
+                        <Border Background=""Transparent"" Padding=""4,0"">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width=""*""/>
+                                    <ColumnDefinition Width=""Auto""/>
+                                </Grid.ColumnDefinitions>
+                                <ContentPresenter Grid.Column=""0"" VerticalAlignment=""Center"" HorizontalAlignment=""Left""/>
+                                <Border x:Name=""track"" Grid.Column=""1"" Width=""38"" Height=""20"" CornerRadius=""10"" Background=""#CBD5E1"" VerticalAlignment=""Center"" Margin=""10,0,0,0"">
+                                    <Ellipse x:Name=""thumb"" Width=""14"" Height=""14"" Fill=""#FFFFFF"" HorizontalAlignment=""Left"" VerticalAlignment=""Center"" Margin=""3,0,0,0"">
+                                        <Ellipse.RenderTransform>
+                                            <TranslateTransform x:Name=""thumbTx"" X=""0""/>
+                                        </Ellipse.RenderTransform>
+                                        <Ellipse.Effect>
+                                            <DropShadowEffect BlurRadius=""4"" ShadowDepth=""1"" Direction=""270"" Color=""#0F172A"" Opacity=""0.22""/>
+                                        </Ellipse.Effect>
+                                    </Ellipse>
+                                </Border>
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property=""IsMouseOver"" Value=""True"">
+                                <Setter Property=""Foreground"" Value=""#0F172A""/>
+                            </Trigger>
+                            <Trigger Property=""IsChecked"" Value=""True"">
+                                <Setter TargetName=""track"" Property=""Background"" Value=""#E11D48""/>
+                                <Setter Property=""Foreground"" Value=""#BE123C""/>
+                                <Setter Property=""FontWeight"" Value=""SemiBold""/>
+                            </Trigger>
+                            <EventTrigger RoutedEvent=""ToggleButton.Checked"">
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName=""thumbTx"" Storyboard.TargetProperty=""X"" To=""18"" Duration=""0:0:0.16"">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode=""EaseOut""/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </EventTrigger>
+                            <EventTrigger RoutedEvent=""ToggleButton.Unchecked"">
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName=""thumbTx"" Storyboard.TargetProperty=""X"" To=""0"" Duration=""0:0:0.16"">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode=""EaseOut""/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </EventTrigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
         </Style>
 
         <Style x:Key=""LinkBtn"" TargetType=""Button"">
@@ -2148,13 +2883,20 @@ namespace AntigravitySyncTool
                         <!-- Card 2: Export / Import -->
                         <Border Grid.Row=""2"" Style=""{StaticResource GlassCardStyle}"">
                             <StackPanel>
-                                <StackPanel Orientation=""Horizontal"" Margin=""0,0,0,12"">
-                                    <Border Width=""4"" Height=""16"" CornerRadius=""2"" Background=""#059669"" Margin=""0,0,9,0""/>
-                                    <TextBlock Text=""导出与导入"" FontSize=""15"" FontWeight=""Bold"" Foreground=""#0F172A"" VerticalAlignment=""Center""/>
-                                    <Border x:Name=""BdSmartHint"" Background=""#CCEDE9FE"" CornerRadius=""7"" Padding=""10,4"" Margin=""12,0,0,0"" VerticalAlignment=""Center"">
-                                        <TextBlock x:Name=""TxtSmartHint"" Text=""正在对比本机与中转站..."" FontSize=""12"" FontWeight=""SemiBold"" Foreground=""#6D28D9""/>
-                                    </Border>
-                                </StackPanel>
+                                <Grid Margin=""0,0,0,12"">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width=""*""/>
+                                        <ColumnDefinition Width=""Auto""/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column=""0"" Orientation=""Horizontal"" VerticalAlignment=""Center"">
+                                        <Border Width=""4"" Height=""16"" CornerRadius=""2"" Background=""#059669"" Margin=""0,0,9,0""/>
+                                        <TextBlock Text=""导出与导入"" FontSize=""15"" FontWeight=""Bold"" Foreground=""#0F172A"" VerticalAlignment=""Center""/>
+                                        <Border x:Name=""BdSmartHint"" Background=""#CCEDE9FE"" CornerRadius=""7"" Padding=""10,4"" Margin=""12,0,0,0"" VerticalAlignment=""Center"">
+                                            <TextBlock x:Name=""TxtSmartHint"" Text=""正在对比本机与中转站..."" FontSize=""12"" FontWeight=""SemiBold"" Foreground=""#6D28D9""/>
+                                        </Border>
+                                    </StackPanel>
+                                    <Button x:Name=""BtnRefreshStatus"" Grid.Column=""1"" Content=""↻ 刷新状态"" Style=""{StaticResource SecondaryBtn}"" Height=""28"" Padding=""12,0"" FontSize=""12"" FontWeight=""SemiBold"" Margin=""10,0,0,0"" VerticalAlignment=""Center"" ToolTip=""重新检测本机与中转站的最新状态及差异""/>
+                                </Grid>
 
                                 <Grid>
                                     <Grid.ColumnDefinitions>
@@ -2188,7 +2930,14 @@ namespace AntigravitySyncTool
                                             </StackPanel>
                                         </Border>
 
-                                        <Button Grid.Row=""2"" x:Name=""BtnExport"" Content=""导出到中转站"" Width=""190"" HorizontalAlignment=""Center"" Style=""{StaticResource PrimaryBlueBtn}""/>
+                                        <StackPanel Grid.Row=""2"" Orientation=""Horizontal"" HorizontalAlignment=""Center"" VerticalAlignment=""Center"">
+                                            <Button x:Name=""BtnExport"" Content=""导出到中转站"" Width=""142"" Style=""{StaticResource PrimaryBlueBtn}""/>
+                                            <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"" Margin=""10,0,0,0"">
+                                                <CheckBox x:Name=""ChkAutoExport"" Content=""定时"" VerticalAlignment=""Center"" FontSize=""12"" FontWeight=""SemiBold"" Foreground=""#334155""/>
+                                                <ComboBox x:Name=""CboAutoInterval"" Width=""74"" Height=""28"" Margin=""5,0,0,0"" FontSize=""12"" VerticalContentAlignment=""Center""/>
+                                                <TextBlock x:Name=""TxtAutoCountdown"" Text="""" FontSize=""11.5"" FontWeight=""SemiBold"" Foreground=""#2563EB"" VerticalAlignment=""Center"" Margin=""6,0,0,0""/>
+                                            </StackPanel>
+                                        </StackPanel>
                                     </Grid>
 
                                     <!-- Center Divider -->
@@ -2225,26 +2974,42 @@ namespace AntigravitySyncTool
                             </StackPanel>
                         </Border>
 
-                        <!-- Card 3: Lightweight Status Bar -->
-                        <Border Grid.Row=""4"" Style=""{StaticResource GlassCardStyle}"" Padding=""20,12"">
-                            <DockPanel LastChildFill=""True"">
-                                <Grid DockPanel.Dock=""Top"" Margin=""0,0,0,8"">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width=""Auto""/>
-                                        <ColumnDefinition Width=""*""/>
-                                        <ColumnDefinition Width=""Auto""/>
-                                    </Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column=""0"" Orientation=""Horizontal"" VerticalAlignment=""Center"">
-                                        <Border Width=""4"" Height=""14"" CornerRadius=""2"" Background=""#64748B"" Margin=""0,0,8,0""/>
-                                        <TextBlock Text=""实时状态"" FontSize=""13.5"" FontWeight=""Bold"" Foreground=""#334155""/>
-                                    </StackPanel>
-                                    <ProgressBar x:Name=""ProgressSync"" Grid.Column=""1"" Height=""6"" Margin=""16,0,16,0"" VerticalAlignment=""Center"" Foreground=""#2563EB"" Background=""#C8CBD5E1"" BorderThickness=""0""/>
-                                    <Button x:Name=""BtnJumpLog"" Grid.Column=""2"" Content=""查看详细日志 →"" Style=""{StaticResource LinkBtn}"" VerticalAlignment=""Center""/>
-                                </Grid>
-                                <TextBox x:Name=""TxtMiniLog"" IsReadOnly=""True"" TextWrapping=""Wrap"" VerticalScrollBarVisibility=""Auto""
-                                         Padding=""10,6"" FontFamily=""Consolas, Microsoft YaHei UI"" FontSize=""12""
-                                         Background=""#B8F8FAFC"" Foreground=""#334155"" BorderBrush=""#CBD5E1"" BorderThickness=""1""/>
-                            </DockPanel>
+                        <!-- Card 3: Lightweight Status Bar + Quick Toggle Switches -->
+                        <Border Grid.Row=""4"" Style=""{StaticResource GlassCardStyle}"" Padding=""18,12"">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width=""*""/>
+                                    <ColumnDefinition Width=""24""/>
+                                    <ColumnDefinition Width=""205""/>
+                                </Grid.ColumnDefinitions>
+
+                                <DockPanel Grid.Column=""0"" LastChildFill=""True"">
+                                    <Grid DockPanel.Dock=""Top"" Margin=""0,0,0,8"">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width=""Auto""/>
+                                            <ColumnDefinition Width=""*""/>
+                                            <ColumnDefinition Width=""Auto""/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column=""0"" Orientation=""Horizontal"" VerticalAlignment=""Center"">
+                                            <Border Width=""4"" Height=""14"" CornerRadius=""2"" Background=""#64748B"" Margin=""0,0,8,0""/>
+                                            <TextBlock Text=""实时状态"" FontSize=""13.5"" FontWeight=""Bold"" Foreground=""#334155""/>
+                                        </StackPanel>
+                                        <ProgressBar x:Name=""ProgressSync"" Grid.Column=""1"" Height=""6"" Margin=""14,0,14,0"" VerticalAlignment=""Center"" Foreground=""#2563EB"" Background=""#C8CBD5E1"" BorderThickness=""0""/>
+                                        <Button x:Name=""BtnJumpLog"" Grid.Column=""2"" Content=""查看详细日志 →"" Style=""{StaticResource LinkBtn}"" VerticalAlignment=""Center""/>
+                                    </Grid>
+                                    <TextBox x:Name=""TxtMiniLog"" IsReadOnly=""True"" TextWrapping=""Wrap"" VerticalScrollBarVisibility=""Auto""
+                                             Padding=""10,6"" FontFamily=""Consolas, Microsoft YaHei UI"" FontSize=""12""
+                                             Background=""#B8F8FAFC"" Foreground=""#334155"" BorderBrush=""#CBD5E1"" BorderThickness=""1""/>
+                                </DockPanel>
+
+                                <Border Grid.Column=""1"" Width=""1"" Background=""#B8CBD5E1"" HorizontalAlignment=""Center"" Margin=""0,2""/>
+
+                                <StackPanel Grid.Column=""2"" VerticalAlignment=""Center"">
+                                    <ToggleButton x:Name=""TglAutoStart"" Content=""开机自启动"" Style=""{StaticResource PillToggleBtn}"" Margin=""0,0,0,6""/>
+                                    <ToggleButton x:Name=""TglTrayResident"" Content=""托盘常驻"" Style=""{StaticResource PillToggleBtn}"" Margin=""0,0,0,6""/>
+                                    <ToggleButton x:Name=""TglShutdownAfterExport"" Content=""收工延时关机"" Style=""{StaticResource PillShutdownBtn}""/>
+                                </StackPanel>
+                            </Grid>
                         </Border>
                     </Grid>
 
@@ -2312,27 +3077,55 @@ namespace AntigravitySyncTool
 </Window>";
 
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
-            Application app = new Application();
-            Window win = (Window)XamlReader.Parse(MainWindowXaml);
-            try
+            bool createdNew;
+            using (Mutex mutex = new Mutex(true, @"Local\AntigravitySyncTool_SingleInstance_Mutex", out createdNew))
             {
-                string exePath = Process.GetCurrentProcess().MainModule.FileName;
-                using (System.Drawing.Icon ico = System.Drawing.Icon.ExtractAssociatedIcon(exePath))
+                if (!createdNew)
                 {
-                    if (ico != null)
+                    try
                     {
-                        win.Icon = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(
-                            ico.Handle,
-                            Int32Rect.Empty,
-                            System.Windows.Media.Imaging.BitmapSizeOptions.FromEmptyOptions());
+                        using (EventWaitHandle existing = EventWaitHandle.OpenExisting(@"Local\AntigravitySyncTool_ShowWindow_Event"))
+                        {
+                            existing.Set();
+                        }
+                    }
+                    catch { }
+                    return;
+                }
+
+                bool startMinimized = false;
+                if (args != null)
+                {
+                    foreach (string a in args)
+                    {
+                        if (string.Equals(a, "--minimized", StringComparison.OrdinalIgnoreCase))
+                            startMinimized = true;
                     }
                 }
+
+                EventWaitHandle showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\AntigravitySyncTool_ShowWindow_Event");
+                Application app = new Application();
+                Window win = (Window)XamlReader.Parse(MainWindowXaml);
+                try
+                {
+                    string exePath = Process.GetCurrentProcess().MainModule.FileName;
+                    using (System.Drawing.Icon ico = System.Drawing.Icon.ExtractAssociatedIcon(exePath))
+                    {
+                        if (ico != null)
+                        {
+                            win.Icon = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(
+                                ico.Handle,
+                                Int32Rect.Empty,
+                                System.Windows.Media.Imaging.BitmapSizeOptions.FromEmptyOptions());
+                        }
+                    }
+                }
+                catch { }
+                new AppController(win, startMinimized, showEvent);
+                app.Run(win);
             }
-            catch { }
-            new AppController(win);
-            app.Run(win);
         }
     }
 }
