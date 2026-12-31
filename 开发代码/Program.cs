@@ -49,6 +49,26 @@ namespace AntigravitySyncTool
         public int LocalNewer = 0;
         public int RelayNewer = 0;
         public int Same = 0;
+        public List<string> SampleRelayFiles = new List<string>();
+
+        public void AddRelaySample(string path)
+        {
+            if (SampleRelayFiles.Count >= 3 || string.IsNullOrEmpty(path)) return;
+            string label = path;
+            try
+            {
+                string trimmed = path.TrimEnd('\\', '/');
+                string name = System.IO.Path.GetFileName(trimmed);
+                string parent = System.IO.Path.GetFileName(System.IO.Path.GetDirectoryName(trimmed));
+                if (!string.IsNullOrEmpty(parent) && !string.IsNullOrEmpty(name))
+                    label = parent + "\\" + name;
+                else if (!string.IsNullOrEmpty(name))
+                    label = name;
+            }
+            catch { }
+            if (!SampleRelayFiles.Contains(label))
+                SampleRelayFiles.Add(label);
+        }
     }
 
     internal static class NativeGlass
@@ -120,6 +140,8 @@ namespace AntigravitySyncTool
         private readonly string _toolDataDir;
         private readonly string _configPath;
         private readonly string _backupsDir;
+        private readonly string _logFilePath;
+        private readonly object _logLock = new object();
         private readonly string[] _syncSubDirs = new string[] { "conversations", "brain", "annotations" };
         private readonly string[] _dbFiles = new string[] {
             "conversation_summaries.db",
@@ -221,6 +243,7 @@ namespace AntigravitySyncTool
             _toolDataDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AntigravitySyncTool");
             _configPath = System.IO.Path.Combine(_toolDataDir, "config.ini");
             _backupsDir = System.IO.Path.Combine(_toolDataDir, "backups");
+            _logFilePath = System.IO.Path.Combine(_toolDataDir, "sync.log");
 
             EnsureDir(_toolDataDir);
             EnsureDir(_backupsDir);
@@ -566,6 +589,7 @@ namespace AntigravitySyncTool
 
         private void SaveConfig()
         {
+            if (_isLoadingConfig) return;
             try
             {
                 EnsureDir(_toolDataDir);
@@ -725,7 +749,7 @@ namespace AntigravitySyncTool
             }
             catch (Exception ex)
             {
-                Log("[错误] 启动客户端失败：" + ex.Message);
+                Log("[错误] 启动客户端失败：" + FormatExceptionDetail(ex));
                 MessageBox.Show(_win, "启动 Antigravity 客户端失败：\n" + ex.Message, "错误", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
@@ -901,6 +925,18 @@ namespace AntigravitySyncTool
             return "";
         }
 
+        private bool IsSelfSyncedRelay(string relay, SyncMeta meta, string savedId, string savedRelay)
+        {
+            string relayKey = GetRelaySyncKey(meta);
+            if (string.IsNullOrEmpty(relayKey)) return false;
+            if (string.Equals(savedId, "RESTORED", StringComparison.Ordinal)) return false;
+            bool idMatched = string.Equals(savedRelay, relay, StringComparison.OrdinalIgnoreCase) &&
+                             string.Equals(savedId, relayKey, StringComparison.Ordinal);
+            if (idMatched) return true;
+            return !string.IsNullOrEmpty(meta.Machine) &&
+                   string.Equals(meta.Machine, Environment.MachineName, StringComparison.OrdinalIgnoreCase);
+        }
+
         private void OnRefreshStatusClick(object sender, RoutedEventArgs e)
         {
             if (_isBusy || _pauseAutoTimer) return;
@@ -1020,17 +1056,24 @@ namespace AntigravitySyncTool
                         SyncMeta meta = ReadSyncMeta(relay);
                         string relayKey = GetRelaySyncKey(meta);
                         bool hasRelayMeta = !string.IsNullOrEmpty(relayKey);
-                        bool isSameRelay = string.Equals(savedRelay, relay, StringComparison.OrdinalIgnoreCase);
+                        bool isSelfRelay = IsSelfSyncedRelay(relay, meta, savedId, savedRelay);
                         bool unsyncedFromOther = hasRelayMeta
                             && !string.IsNullOrEmpty(meta.Machine)
                             && !string.Equals(meta.Machine, Environment.MachineName, StringComparison.OrdinalIgnoreCase)
-                            && !(isSameRelay && string.Equals(savedId, relayKey, StringComparison.Ordinal));
+                            && !isSelfRelay;
 
                         SyncDiffStats stats = CompareDirectories(_localAgyDir, relay, includeDb);
                         int relayChanges = stats.RelayNewer + stats.RelayOnly;
                         int localChanges = stats.LocalNewer + stats.LocalOnly;
 
-                        if (relayChanges > 0 && localChanges > 0)
+                        if (isSelfRelay && stats.RelayNewer == 0 && stats.RelayOnly > 0)
+                        {
+                            if (localChanges > 0)
+                                hint = string.Format("本机较新（+{0} 改动 / 已删 {1} 项），完工后建议【导出到中转站】", localChanges, stats.RelayOnly);
+                            else
+                                hint = string.Format("本机已删除 {0} 项，完工后建议【导出到中转站】同步清理", stats.RelayOnly);
+                        }
+                        else if (relayChanges > 0 && localChanges > 0)
                         {
                             if (stats.RelayNewer > 0)
                                 hint = string.Format("本机改动 +{0} / 中转站较新 +{1}，建议先【增量导入本机】", localChanges, relayChanges);
@@ -1150,6 +1193,7 @@ namespace AntigravitySyncTool
             if (!lExists && rExists)
             {
                 stats.RelayOnly += CountUserProjects(relayProjDir);
+                stats.AddRelaySample(relayProjDir);
                 return;
             }
 
@@ -1169,7 +1213,10 @@ namespace AntigravitySyncTool
                 string name = System.IO.Path.GetFileName(rFile);
                 string lFile = System.IO.Path.Combine(localProjDir, name);
                 if (!File.Exists(lFile) || !IsUserProjectFile(lFile))
+                {
                     stats.RelayOnly++;
+                    stats.AddRelaySample(rFile);
+                }
             }
         }
 
@@ -1242,8 +1289,7 @@ namespace AntigravitySyncTool
                     {
                         try
                         {
-                            File.SetAttributes(dstFile, FileAttributes.Normal);
-                            File.Delete(dstFile);
+                            SafeDeleteFile(dstFile);
                             deleted++;
                         }
                         catch
@@ -1269,6 +1315,7 @@ namespace AntigravitySyncTool
             if (!lExists && rExists)
             {
                 stats.RelayOnly += CountFilesRecursive(relayDir, true);
+                stats.AddRelaySample(relayDir);
                 return;
             }
 
@@ -1288,7 +1335,10 @@ namespace AntigravitySyncTool
                 if (IsTempSyncFile(name)) continue;
                 string lFile = System.IO.Path.Combine(localDir, name);
                 if (!File.Exists(lFile))
+                {
                     stats.RelayOnly++;
+                    stats.AddRelaySample(rFile);
+                }
             }
 
             foreach (string lSub in Directory.GetDirectories(localDir))
@@ -1301,7 +1351,10 @@ namespace AntigravitySyncTool
                 string name = System.IO.Path.GetFileName(rSub);
                 string lSub = System.IO.Path.Combine(localDir, name);
                 if (!Directory.Exists(lSub))
+                {
                     stats.RelayOnly += CountFilesRecursive(rSub, true);
+                    stats.AddRelaySample(rSub);
+                }
             }
         }
 
@@ -1311,7 +1364,7 @@ namespace AntigravitySyncTool
             bool rExists = File.Exists(relayFile);
             if (!lExists && !rExists) return;
             if (lExists && !rExists) { stats.LocalOnly++; return; }
-            if (!lExists && rExists) { stats.RelayOnly++; return; }
+            if (!lExists && rExists) { stats.RelayOnly++; stats.AddRelaySample(relayFile); return; }
 
             if (IsFileSame(localFile, relayFile))
             {
@@ -1324,7 +1377,10 @@ namespace AntigravitySyncTool
             if (fiL.LastWriteTimeUtc > fiR.LastWriteTimeUtc)
                 stats.LocalNewer++;
             else if (fiR.LastWriteTimeUtc > fiL.LastWriteTimeUtc)
+            {
                 stats.RelayNewer++;
+                stats.AddRelaySample(relayFile);
+            }
             else
                 stats.LocalNewer++;
         }
@@ -1625,18 +1681,18 @@ namespace AntigravitySyncTool
             SyncMeta metaPre = ReadSyncMeta(relay);
             string relayKey = GetRelaySyncKey(metaPre);
             bool hasRelayMeta = !string.IsNullOrEmpty(relayKey);
-            bool isSameRelay = string.Equals(_lastSyncedRelay, relay, StringComparison.OrdinalIgnoreCase);
+            bool isSelfRelay = IsSelfSyncedRelay(relay, metaPre, _lastSyncedId, _lastSyncedRelay);
             bool unsyncedFromOther = hasRelayMeta
                 && !string.IsNullOrEmpty(metaPre.Machine)
                 && !string.Equals(metaPre.Machine, Environment.MachineName, StringComparison.OrdinalIgnoreCase)
-                && !(isSameRelay && string.Equals(_lastSyncedId, relayKey, StringComparison.Ordinal));
+                && !isSelfRelay;
 
             SyncDiffStats statsPre = CompareDirectories(_localAgyDir, relay, includeDb);
             int willOverwriteNewer = exportMirror ? statsPre.RelayNewer : 0;
             int willDelete = exportMirror ? statsPre.RelayOnly : 0;
             bool relayActuallyHasNewerData = (statsPre.RelayNewer > 0 || statsPre.RelayOnly > 0);
 
-            if (willOverwriteNewer > 0 || willDelete > 0 || (unsyncedFromOther && relayActuallyHasNewerData))
+            if (willOverwriteNewer > 0 || (willDelete > 0 && !isSelfRelay) || (unsyncedFromOther && relayActuallyHasNewerData))
             {
                 StringBuilder sbWarn = new StringBuilder();
                 if (hasRelayMeta)
@@ -1732,7 +1788,7 @@ namespace AntigravitySyncTool
                 }
                 catch (Exception ex)
                 {
-                    Log("[错误] 导出失败：" + ex.Message);
+                    Log("[错误] 导出失败：" + FormatExceptionDetail(ex));
                     InvokeUI(delegate { MessageBox.Show(_win, "导出失败：\n" + ex.Message, "错误", MessageBoxButton.OK, MessageBoxImage.Error); });
                 }
                 finally
@@ -1877,7 +1933,7 @@ namespace AntigravitySyncTool
                 }
                 catch (Exception ex)
                 {
-                    Log("[错误] 导入失败：" + ex.Message);
+                    Log("[错误] 导入失败：" + FormatExceptionDetail(ex));
                     InvokeUI(delegate { MessageBox.Show(_win, "导入失败：\n" + ex.Message, "错误", MessageBoxButton.OK, MessageBoxImage.Error); });
                 }
                 finally
@@ -1910,7 +1966,7 @@ namespace AntigravitySyncTool
                 }
                 catch (Exception ex)
                 {
-                    Log("[错误] 手动备份失败：" + ex.Message);
+                    Log("[错误] 手动备份失败：" + FormatExceptionDetail(ex));
                     InvokeUI(delegate { MessageBox.Show(_win, "备份失败：\n" + ex.Message, "错误", MessageBoxButton.OK, MessageBoxImage.Error); });
                 }
                 finally
@@ -1978,7 +2034,7 @@ namespace AntigravitySyncTool
 
                     Log(string.Format("回退完成！已恢复/更新 {0} 个，删除多余 {1} 个，跳过未变化 {2} 个文件。", copied, deleted, skipped));
                     InvokeUI(delegate {
-                        _lastSyncedId = "";
+                        _lastSyncedId = "RESTORED";
                         SaveConfig();
                         RefreshBackupList();
                         RefreshLocalStatus();
@@ -1989,7 +2045,7 @@ namespace AntigravitySyncTool
                 }
                 catch (Exception ex)
                 {
-                    Log("[错误] 回退失败：" + ex.Message);
+                    Log("[错误] 回退失败：" + FormatExceptionDetail(ex));
                     InvokeUI(delegate { MessageBox.Show(_win, "回退失败：\n" + ex.Message, "错误", MessageBoxButton.OK, MessageBoxImage.Error); });
                 }
                 finally
@@ -2016,7 +2072,8 @@ namespace AntigravitySyncTool
 
             try
             {
-                Directory.Delete(selected.FolderPath, true);
+                ClearDirectory(selected.FolderPath);
+                SafeDeleteDirectory(selected.FolderPath);
                 Log("已删除备份点：" + selected.FolderName);
                 RefreshBackupList();
             }
@@ -2235,11 +2292,21 @@ namespace AntigravitySyncTool
                 {
                     List<string> runningNames;
                     bool clientRunning = IsAntigravityRunning(out runningNames);
+                    SyncMeta metaPre = ReadSyncMeta(relay);
+                    bool isSelfRelay = IsSelfSyncedRelay(relay, metaPre, _lastSyncedId, _lastSyncedRelay);
                     SyncDiffStats stats = CompareDirectories(_localAgyDir, relay, includeDb && !clientRunning);
 
-                    if (stats.RelayNewer > 0 || stats.RelayOnly > 0)
+                    if (stats.RelayNewer > 0 || (stats.RelayOnly > 0 && !isSelfRelay))
                     {
-                        Log(string.Format("[定时导出已拦截] 中转站有更新或独有文件（更新 {0} / 独有 {1}），为防旧覆盖新已跳过本次自动导出！", stats.RelayNewer, stats.RelayOnly));
+                        string sampleText = stats.SampleRelayFiles.Count > 0
+                            ? "，示例：" + string.Join(" | ", stats.SampleRelayFiles.ToArray())
+                            : "";
+                        Log(string.Format("[定时导出已拦截] 中转站有更新或独有文件（更新 {0} / 独有 {1}；来源={2}，SyncId={3}，已同步={4}{5}），为防旧覆盖新已跳过本次自动导出！",
+                            stats.RelayNewer, stats.RelayOnly,
+                            string.IsNullOrEmpty(metaPre.Machine) ? "未知" : metaPre.Machine,
+                            string.IsNullOrEmpty(metaPre.SyncId) ? "无" : metaPre.SyncId,
+                            isSelfRelay ? "是" : "否",
+                            sampleText));
                         InvokeUI(delegate {
                             _txtAutoCountdown.Text = "已拦截";
                             _txtAutoCountdown.Foreground = BrushFromHex("#B91C1C");
@@ -2248,7 +2315,7 @@ namespace AntigravitySyncTool
                         return;
                     }
 
-                    if (stats.LocalNewer == 0 && stats.LocalOnly == 0)
+                    if (stats.LocalNewer == 0 && stats.LocalOnly == 0 && !(exportMirror && isSelfRelay && stats.RelayOnly > 0))
                     {
                         Log("[定时导出] 本机与中转站无差异，跳过本次写入。");
                         return;
@@ -2290,7 +2357,7 @@ namespace AntigravitySyncTool
                 }
                 catch (Exception ex)
                 {
-                    Log("[定时导出错误] " + ex.Message);
+                    Log("[定时导出错误] " + FormatExceptionDetail(ex));
                 }
                 finally
                 {
@@ -2586,8 +2653,7 @@ namespace AntigravitySyncTool
                     {
                         try
                         {
-                            File.SetAttributes(dstFile, FileAttributes.Normal);
-                            File.Delete(dstFile);
+                            SafeDeleteFile(dstFile);
                             deleted++;
                         }
                         catch
@@ -2616,7 +2682,7 @@ namespace AntigravitySyncTool
                             int count = CountFilesRecursive(dstSub);
                             deleted += (count > 0 ? count : 1);
                             ClearDirectory(dstSub);
-                            Directory.Delete(dstSub, false);
+                            SafeDeleteDirectory(dstSub);
                         }
                         catch
                         {
@@ -2627,17 +2693,71 @@ namespace AntigravitySyncTool
             }
         }
 
+        private void SafeDeleteFile(string filePath)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                if (!File.Exists(filePath)) return;
+                try
+                {
+                    FileAttributes attr = File.GetAttributes(filePath);
+                    if ((attr & FileAttributes.ReadOnly) != 0)
+                    {
+                        File.SetAttributes(filePath, attr & ~FileAttributes.ReadOnly);
+                    }
+                    File.Delete(filePath);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    if ((ex is IOException || ex is UnauthorizedAccessException) && attempt < 2)
+                    {
+                        Thread.Sleep(150);
+                        continue;
+                    }
+                    throw;
+                }
+            }
+        }
+
+        private void SafeDeleteDirectory(string dirPath)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                if (!Directory.Exists(dirPath)) return;
+                try
+                {
+                    FileAttributes attr = File.GetAttributes(dirPath);
+                    if ((attr & FileAttributes.ReadOnly) != 0)
+                    {
+                        File.SetAttributes(dirPath, attr & ~FileAttributes.ReadOnly);
+                    }
+                    Directory.Delete(dirPath, false);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    if ((ex is IOException || ex is UnauthorizedAccessException) && attempt < 2)
+                    {
+                        Thread.Sleep(150);
+                        continue;
+                    }
+                    throw;
+                }
+            }
+        }
+
         private void ClearDirectory(string dir)
         {
+            if (!Directory.Exists(dir)) return;
             foreach (string file in Directory.GetFiles(dir))
             {
-                File.SetAttributes(file, FileAttributes.Normal);
-                File.Delete(file);
+                SafeDeleteFile(file);
             }
             foreach (string sub in Directory.GetDirectories(dir))
             {
                 ClearDirectory(sub);
-                Directory.Delete(sub, false);
+                SafeDeleteDirectory(sub);
             }
         }
 
@@ -2711,9 +2831,47 @@ namespace AntigravitySyncTool
             _win.Dispatcher.BeginInvoke(action);
         }
 
+        private string FormatExceptionDetail(Exception ex)
+        {
+            if (ex == null) return "未知错误";
+            string msg = string.Format("({0}) {1}", ex.GetType().Name, ex.Message);
+            if (ex.InnerException != null)
+            {
+                msg += string.Format(" -> ({0}) {1}", ex.InnerException.GetType().Name, ex.InnerException.Message);
+            }
+            return msg;
+        }
+
         private void Log(string msg)
         {
-            string line = string.Format("[{0}] {1}\r\n", DateTime.Now.ToString("HH:mm:ss"), msg);
+            string nowUi = DateTime.Now.ToString("HH:mm:ss");
+            string nowFile = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            string line = string.Format("[{0}] {1}\r\n", nowUi, msg);
+            string fileLine = string.Format("[{0}] {1}\r\n", nowFile, msg);
+
+            lock (_logLock)
+            {
+                try
+                {
+                    EnsureDir(_toolDataDir);
+                    if (File.Exists(_logFilePath))
+                    {
+                        FileInfo fi = new FileInfo(_logFilePath);
+                        if (fi.Length > 512 * 1024)
+                        {
+                            string[] lines = File.ReadAllLines(_logFilePath, Encoding.UTF8);
+                            int keep = Math.Min(lines.Length, 1000);
+                            int start = lines.Length - keep;
+                            StringBuilder sb = new StringBuilder();
+                            for (int i = start; i < lines.Length; i++) sb.AppendLine(lines[i]);
+                            File.WriteAllText(_logFilePath, sb.ToString(), Encoding.UTF8);
+                        }
+                    }
+                    File.AppendAllText(_logFilePath, fileLine, Encoding.UTF8);
+                }
+                catch { }
+            }
+
             InvokeUI(delegate {
                 _txtFullLog.AppendText(line);
                 _txtFullLog.ScrollToEnd();
@@ -3167,7 +3325,7 @@ namespace AntigravitySyncTool
                             <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"" Margin=""0,0,0,12"">
                                 <TextBlock Text=""Antigravity 对话记录中转工具"" FontSize=""19"" FontWeight=""Bold"" Foreground=""#0F172A"" VerticalAlignment=""Center""/>
                                 <Border Background=""#DBEAFE"" BorderBrush=""#BFDBFE"" BorderThickness=""1"" CornerRadius=""6"" Padding=""7,2"" Margin=""10,2,0,0"" VerticalAlignment=""Center"">
-                                    <TextBlock Text=""v1.4.0"" FontSize=""11.5"" FontWeight=""SemiBold"" Foreground=""#1D4ED8""/>
+                                    <TextBlock Text=""v1.4.1"" FontSize=""11.5"" FontWeight=""SemiBold"" Foreground=""#1D4ED8""/>
                                 </Border>
                             </StackPanel>
 
