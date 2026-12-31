@@ -28,10 +28,10 @@ jobs:
           $exe = "AntigravitySyncTool_$tag.exe"
           $fw = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
           & "$fw\csc.exe" /nologo /target:winexe /optimize+ /codepage:65001 `
-            /win32icon:app.ico /out:$exe `
+            /win32icon:"开发代码\app.ico" /out:$exe `
             /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Xaml.dll /r:System.Windows.Forms.dll `
             /r:"$fw\WPF\WindowsBase.dll" /r:"$fw\WPF\PresentationCore.dll" /r:"$fw\WPF\PresentationFramework.dll" `
-            Program.cs
+            "开发代码\Program.cs"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           echo "TAG=$tag" >> $env:GITHUB_ENV
           echo "EXE=$exe" >> $env:GITHUB_ENV
