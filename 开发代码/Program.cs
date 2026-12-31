@@ -116,6 +116,7 @@ namespace AntigravitySyncTool
     {
         private readonly Window _win;
         private readonly string _localAgyDir;
+        private readonly string _localProjectsDir;
         private readonly string _toolDataDir;
         private readonly string _configPath;
         private readonly string _backupsDir;
@@ -188,6 +189,8 @@ namespace AntigravitySyncTool
         // Sync tracking
         private string _lastSyncedId = "";
         private string _lastSyncedRelay = "";
+        private string _clientExePath = "";
+        private DateTime _lastLaunchUtc = DateTime.MinValue;
         private int _hintVersion = 0;
         private DateTime _lastAutoRefreshUtc = DateTime.MinValue;
 
@@ -214,6 +217,7 @@ namespace AntigravitySyncTool
             _startMinimized = startMinimized;
             _showWindowEvent = showWindowEvent;
             _localAgyDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", "antigravity");
+            _localProjectsDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", "config", "projects");
             _toolDataDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AntigravitySyncTool");
             _configPath = System.IO.Path.Combine(_toolDataDir, "config.ini");
             _backupsDir = System.IO.Path.Combine(_toolDataDir, "backups");
@@ -549,6 +553,7 @@ namespace AntigravitySyncTool
                     else if (key == "TrayResident") _tglTrayResident.IsChecked = (val == "1");
                     else if (key == "LastSyncedId") _lastSyncedId = val;
                     else if (key == "LastSyncedRelay") _lastSyncedRelay = val;
+                    else if (key == "ClientExePath") _clientExePath = val;
                     else if (key == "ImportMode")
                     {
                         if (val == "overwrite") _rbOverwrite.IsChecked = true;
@@ -574,6 +579,7 @@ namespace AntigravitySyncTool
                 sb.AppendLine("ImportMode=" + (_rbOverwrite.IsChecked == true ? "overwrite" : "merge"));
                 sb.AppendLine("LastSyncedId=" + _lastSyncedId);
                 sb.AppendLine("LastSyncedRelay=" + _lastSyncedRelay);
+                sb.AppendLine("ClientExePath=" + _clientExePath);
                 File.WriteAllText(_configPath, sb.ToString(), Encoding.UTF8);
             }
             catch { }
@@ -620,18 +626,144 @@ namespace AntigravitySyncTool
             return matchedNames.Count > 0;
         }
 
+        private void TryRememberClientExePath(List<Process> procs)
+        {
+            if (procs == null || procs.Count == 0) return;
+            foreach (Process p in procs)
+            {
+                try
+                {
+                    if (p.MainModule == null) continue;
+                    string exe = p.MainModule.FileName;
+                    if (string.IsNullOrEmpty(exe) || !File.Exists(exe)) continue;
+                    if (string.Equals(System.IO.Path.GetFileName(exe), "Antigravity.exe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!string.Equals(_clientExePath, exe, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _clientExePath = exe;
+                            SaveConfig();
+                        }
+                        return;
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private string FindAntigravityLaunchTarget()
+        {
+            if (!string.IsNullOrEmpty(_clientExePath) && File.Exists(_clientExePath))
+                return _clientExePath;
+
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            string programFilesX86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+            string[] candidates = new string[] {
+                System.IO.Path.Combine(localAppData, "Programs", "antigravity", "Antigravity.exe"),
+                System.IO.Path.Combine(localAppData, "Antigravity", "Antigravity.exe"),
+                System.IO.Path.Combine(programFiles, "Antigravity", "Antigravity.exe"),
+                System.IO.Path.Combine(programFilesX86, "Antigravity", "Antigravity.exe")
+            };
+            foreach (string c in candidates)
+            {
+                if (!string.IsNullOrEmpty(c) && File.Exists(c))
+                {
+                    _clientExePath = c;
+                    SaveConfig();
+                    return c;
+                }
+            }
+
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string[] shortcuts = new string[] {
+                System.IO.Path.Combine(appData, "Microsoft", "Windows", "Start Menu", "Programs", "Antigravity.lnk"),
+                System.IO.Path.Combine(appData, "Microsoft", "Windows", "Start Menu", "Programs", "Antigravity", "Antigravity.lnk")
+            };
+            foreach (string lnk in shortcuts)
+            {
+                if (!string.IsNullOrEmpty(lnk) && File.Exists(lnk))
+                    return lnk;
+            }
+            return "";
+        }
+
+        private void OnLaunchClient()
+        {
+            if (_isBusy || _pauseAutoTimer) return;
+            if ((DateTime.UtcNow - _lastLaunchUtc).TotalSeconds < 2.5) return;
+
+            string target = FindAntigravityLaunchTarget();
+            if (string.IsNullOrEmpty(target))
+            {
+                _pauseAutoTimer = true;
+                try
+                {
+                    OpenFileDialog dlg = new OpenFileDialog();
+                    dlg.Title = "请选择 Antigravity.exe 客户端程序";
+                    dlg.Filter = "Antigravity 客户端 (*.exe)|*.exe|所有文件 (*.*)|*.*";
+                    if (dlg.ShowDialog(_win) == true && File.Exists(dlg.FileName))
+                    {
+                        _clientExePath = dlg.FileName;
+                        SaveConfig();
+                        target = _clientExePath;
+                    }
+                    else
+                    {
+                        return;
+                    }
+                }
+                finally { _pauseAutoTimer = false; }
+            }
+
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo(target);
+                psi.UseShellExecute = true;
+                Process.Start(psi);
+                _lastLaunchUtc = DateTime.UtcNow;
+                Log("正在启动 Antigravity 客户端...");
+            }
+            catch (Exception ex)
+            {
+                Log("[错误] 启动客户端失败：" + ex.Message);
+                MessageBox.Show(_win, "启动 Antigravity 客户端失败：\n" + ex.Message, "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
         private void RefreshProcessIndicatorOnly()
         {
-            List<string> names;
-            bool running = IsAntigravityRunning(out names);
+            List<Process> procs = GetAntigravityProcesses();
+            List<string> names = new List<string>();
+            foreach (Process p in procs)
+            {
+                try
+                {
+                    string name = p.ProcessName;
+                    if (!names.Contains(name))
+                        names.Add(name);
+                }
+                catch { }
+            }
+            bool running = names.Count > 0;
             if (running)
             {
+                if (string.IsNullOrEmpty(_clientExePath) || !File.Exists(_clientExePath))
+                    TryRememberClientExePath(procs);
                 _txtProcStatus.Text = "客户端运行中 (" + string.Join(", ", names.ToArray()) + ")";
                 _txtProcStatus.Foreground = BrushFromHex("#B91C1C");
                 _bdProcPill.Background = BrushFromHex("#E6FEF2F2");
                 _bdProcPill.BorderBrush = BrushFromHex("#FECACA");
                 _dotProcPulse.Fill = BrushFromHex("#F87171");
                 _dotProcSolid.Fill = BrushFromHex("#DC2626");
+                if (_btnCloseClient != null)
+                {
+                    _btnCloseClient.Content = "一键关闭客户端";
+                    _btnCloseClient.Background = BrushFromHex("#FFF1F2");
+                    _btnCloseClient.BorderBrush = BrushFromHex("#FCA5A5");
+                    _btnCloseClient.Foreground = BrushFromHex("#B91C1C");
+                    _btnCloseClient.ToolTip = "安全关闭正在运行的 Antigravity 客户端";
+                    _btnCloseClient.IsEnabled = !_isBusy;
+                }
             }
             else
             {
@@ -641,10 +773,15 @@ namespace AntigravitySyncTool
                 _bdProcPill.BorderBrush = BrushFromHex("#A7F3D0");
                 _dotProcPulse.Fill = BrushFromHex("#34D399");
                 _dotProcSolid.Fill = BrushFromHex("#059669");
-            }
-            if (_btnCloseClient != null)
-            {
-                _btnCloseClient.IsEnabled = running && !_isBusy;
+                if (_btnCloseClient != null)
+                {
+                    _btnCloseClient.Content = "重启客户端";
+                    _btnCloseClient.Background = BrushFromHex("#ECFDF5");
+                    _btnCloseClient.BorderBrush = BrushFromHex("#6EE7B7");
+                    _btnCloseClient.Foreground = BrushFromHex("#047857");
+                    _btnCloseClient.ToolTip = "重新启动 Antigravity 客户端";
+                    _btnCloseClient.IsEnabled = !_isBusy;
+                }
             }
         }
 
@@ -654,7 +791,7 @@ namespace AntigravitySyncTool
             List<string> names;
             if (!IsAntigravityRunning(out names))
             {
-                RefreshProcessIndicatorOnly();
+                OnLaunchClient();
                 return;
             }
 
@@ -730,9 +867,10 @@ namespace AntigravitySyncTool
             }
             int convCount = CountConversations(_localAgyDir);
             int brainCount = CountDirectories(System.IO.Path.Combine(_localAgyDir, "brain"));
+            int projCount = CountUserProjects(_localProjectsDir);
             bool hasDb = File.Exists(System.IO.Path.Combine(_localAgyDir, "conversation_summaries.db"));
-            _txtLocalSummary.Text = string.Format("对话文件：{0} 个    |    Brain 目录：{1} 个    |    索引 DB：{2}",
-                convCount, brainCount, hasDb ? "存在" : "无");
+            _txtLocalSummary.Text = string.Format("项目：{0} 个    |    对话：{1} 个    |    Brain 目录：{2} 个    |    索引 DB：{3}",
+                projCount, convCount, brainCount, hasDb ? "存在" : "无");
         }
 
         private SyncMeta ReadSyncMeta(string relayDir)
@@ -806,18 +944,25 @@ namespace AntigravitySyncTool
                 return;
             }
             SyncMeta meta = ReadSyncMeta(relay);
+            int projCount = CountUserProjects(System.IO.Path.Combine(relay, "projects"));
             if (!string.IsNullOrEmpty(meta.ExportTime) || !string.IsNullOrEmpty(meta.Machine))
             {
                 _bdRelayHighlight.Visibility = Visibility.Visible;
                 _txtRelayHighlight.Text = string.Format("最新导出：{0}   |   来源电脑：{1}", meta.ExportTime, meta.Machine);
                 string countText = string.IsNullOrEmpty(meta.ConvCount) ? CountConversations(relay).ToString() : meta.ConvCount;
-                _txtRelayCount.Text = string.Format("中转站含 {0} 个对话文件", countText);
+                if (projCount > 0)
+                    _txtRelayCount.Text = string.Format("中转站含 {0} 个对话文件 · {1} 个项目配置", countText, projCount);
+                else
+                    _txtRelayCount.Text = string.Format("中转站含 {0} 个对话文件", countText);
             }
             else
             {
                 _bdRelayHighlight.Visibility = Visibility.Collapsed;
                 int c = CountConversations(relay);
-                _txtRelayCount.Text = string.Format("中转站目录已就绪（当前含 {0} 个对话文件，尚无导出记录）", c);
+                if (projCount > 0)
+                    _txtRelayCount.Text = string.Format("中转站目录已就绪（当前含 {0} 个对话文件 · {1} 个项目配置，尚无导出记录）", c, projCount);
+                else
+                    _txtRelayCount.Text = string.Format("中转站目录已就绪（当前含 {0} 个对话文件，尚无导出记录）", c);
             }
             UpdateSmartHintAsync(showRefreshingState);
         }
@@ -861,6 +1006,10 @@ namespace AntigravitySyncTool
                     foreach (string sub in _syncSubDirs)
                     {
                         if (Directory.Exists(System.IO.Path.Combine(relay, sub))) { hasRelayData = true; break; }
+                    }
+                    if (!hasRelayData && Directory.Exists(System.IO.Path.Combine(relay, "projects")))
+                    {
+                        hasRelayData = true;
                     }
                     if (!hasRelayData)
                     {
@@ -948,7 +1097,162 @@ namespace AntigravitySyncTool
                 string rDb = System.IO.Path.Combine(relayRoot, "conversation_summaries.db");
                 CompareSingleFile(lDb, rDb, stats);
             }
+            CompareProjectsDir(_localProjectsDir, System.IO.Path.Combine(relayRoot, "projects"), stats);
             return stats;
+        }
+
+        private bool IsSidecarProjectFile(string filePath)
+        {
+            try
+            {
+                string content = File.ReadAllText(filePath, Encoding.UTF8);
+                return content.IndexOf("\"sidecar\"", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private bool IsUserProjectFile(string filePath)
+        {
+            if (string.IsNullOrEmpty(filePath) || !filePath.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                return false;
+            return !IsSidecarProjectFile(filePath);
+        }
+
+        private int CountUserProjects(string projectsDir)
+        {
+            if (string.IsNullOrEmpty(projectsDir) || !Directory.Exists(projectsDir)) return 0;
+            int count = 0;
+            try
+            {
+                foreach (string f in Directory.GetFiles(projectsDir, "*.json"))
+                {
+                    if (IsUserProjectFile(f)) count++;
+                }
+            }
+            catch { }
+            return count;
+        }
+
+        private void CompareProjectsDir(string localProjDir, string relayProjDir, SyncDiffStats stats)
+        {
+            bool lExists = Directory.Exists(localProjDir);
+            bool rExists = Directory.Exists(relayProjDir);
+            if (!lExists && !rExists) return;
+
+            if (lExists && !rExists)
+            {
+                stats.LocalOnly += CountUserProjects(localProjDir);
+                return;
+            }
+            if (!lExists && rExists)
+            {
+                stats.RelayOnly += CountUserProjects(relayProjDir);
+                return;
+            }
+
+            foreach (string lFile in Directory.GetFiles(localProjDir, "*.json"))
+            {
+                if (!IsUserProjectFile(lFile)) continue;
+                string name = System.IO.Path.GetFileName(lFile);
+                string rFile = System.IO.Path.Combine(relayProjDir, name);
+                if (!File.Exists(rFile) || !IsUserProjectFile(rFile))
+                    stats.LocalOnly++;
+                else
+                    CompareSingleFile(lFile, rFile, stats);
+            }
+            foreach (string rFile in Directory.GetFiles(relayProjDir, "*.json"))
+            {
+                if (!IsUserProjectFile(rFile)) continue;
+                string name = System.IO.Path.GetFileName(rFile);
+                string lFile = System.IO.Path.Combine(localProjDir, name);
+                if (!File.Exists(lFile) || !IsUserProjectFile(lFile))
+                    stats.RelayOnly++;
+            }
+        }
+
+        private void SyncProjectsDirectory(string srcDir, string dstDir, bool mirrorMode, bool forceOverwrite, bool hotReadShared, ref int copied, ref int skipped, ref int deleted)
+        {
+            if (string.IsNullOrEmpty(srcDir) || !Directory.Exists(srcDir)) return;
+
+            List<string> userFiles = new List<string>();
+            foreach (string f in Directory.GetFiles(srcDir, "*.json"))
+            {
+                if (IsUserProjectFile(f)) userFiles.Add(f);
+            }
+
+            if (userFiles.Count == 0 && !Directory.Exists(dstDir)) return;
+            EnsureDir(dstDir);
+
+            foreach (string file in userFiles)
+            {
+                string fileName = System.IO.Path.GetFileName(file);
+                string destFile = System.IO.Path.Combine(dstDir, fileName);
+                bool shouldCopy = true;
+                if (!forceOverwrite && File.Exists(destFile))
+                {
+                    if (IsFileSame(file, destFile))
+                    {
+                        shouldCopy = false;
+                    }
+                    else if (!mirrorMode)
+                    {
+                        FileInfo fiSrc = new FileInfo(file);
+                        FileInfo fiDst = new FileInfo(destFile);
+                        if (fiSrc.LastWriteTimeUtc > fiDst.LastWriteTimeUtc ||
+                            (Math.Abs((fiSrc.LastWriteTimeUtc - fiDst.LastWriteTimeUtc).TotalSeconds) <= 2.0 && fiSrc.Length != fiDst.Length))
+                        {
+                            shouldCopy = true;
+                        }
+                        else
+                        {
+                            shouldCopy = false;
+                        }
+                    }
+                }
+                if (shouldCopy)
+                {
+                    if (hotReadShared)
+                    {
+                        try { CopyFileReadShared(file, destFile); copied++; }
+                        catch { skipped++; }
+                    }
+                    else
+                    {
+                        File.Copy(file, destFile, true);
+                        copied++;
+                    }
+                }
+                else
+                {
+                    skipped++;
+                }
+            }
+
+            if (mirrorMode && Directory.Exists(dstDir))
+            {
+                foreach (string dstFile in Directory.GetFiles(dstDir, "*.json"))
+                {
+                    if (!IsUserProjectFile(dstFile)) continue;
+                    string fileName = System.IO.Path.GetFileName(dstFile);
+                    string correspondingSrc = System.IO.Path.Combine(srcDir, fileName);
+                    if (!File.Exists(correspondingSrc) || !IsUserProjectFile(correspondingSrc))
+                    {
+                        try
+                        {
+                            File.SetAttributes(dstFile, FileAttributes.Normal);
+                            File.Delete(dstFile);
+                            deleted++;
+                        }
+                        catch
+                        {
+                            if (!hotReadShared) throw;
+                        }
+                    }
+                }
+            }
         }
 
         private void CompareDirRecursive(string localDir, string relayDir, SyncDiffStats stats)
@@ -1396,6 +1700,10 @@ namespace AntigravitySyncTool
                     {
                         CopyDbFiles(_localAgyDir, relay, false, ref copied, ref skipped);
                     }
+                    if (Directory.Exists(_localProjectsDir))
+                    {
+                        SyncProjectsDirectory(_localProjectsDir, System.IO.Path.Combine(relay, "projects"), exportMirror, false, false, ref copied, ref skipped, ref deleted);
+                    }
 
                     int convCount = CountConversations(relay);
                     string syncId = DateTime.Now.ToString("yyyyMMdd_HHmmss") + "_" + Environment.MachineName;
@@ -1541,6 +1849,11 @@ namespace AntigravitySyncTool
                     {
                         CopyDbFiles(relay, _localAgyDir, false, ref copied, ref skipped);
                     }
+                    string relayProjDir = System.IO.Path.Combine(relay, "projects");
+                    if (Directory.Exists(relayProjDir))
+                    {
+                        SyncProjectsDirectory(relayProjDir, _localProjectsDir, overwrite, false, false, ref copied, ref skipped, ref deleted);
+                    }
 
                     SyncMeta importedMeta = ReadSyncMeta(relay);
                     string importedKey = GetRelaySyncKey(importedMeta);
@@ -1657,6 +1970,11 @@ namespace AntigravitySyncTool
                     {
                         CopyDbFiles(selected.FolderPath, _localAgyDir, true, ref copied, ref skipped);
                     }
+                    string backupProjDir = System.IO.Path.Combine(selected.FolderPath, "projects");
+                    if (Directory.Exists(backupProjDir))
+                    {
+                        SyncProjectsDirectory(backupProjDir, _localProjectsDir, true, false, false, ref copied, ref skipped, ref deleted);
+                    }
 
                     Log(string.Format("回退完成！已恢复/更新 {0} 个，删除多余 {1} 个，跳过未变化 {2} 个文件。", copied, deleted, skipped));
                     InvokeUI(delegate {
@@ -1733,6 +2051,10 @@ namespace AntigravitySyncTool
             if (hasDb)
             {
                 CopyDbFiles(_localAgyDir, folder, true, ref copied, ref skipped);
+            }
+            if (Directory.Exists(_localProjectsDir))
+            {
+                SyncProjectsDirectory(_localProjectsDir, System.IO.Path.Combine(folder, "projects"), false, true, false, ref copied, ref skipped, ref dummyDeleted);
             }
 
             int convCount = CountConversations(folder);
@@ -1945,6 +2267,10 @@ namespace AntigravitySyncTool
                     if (includeDb && !clientRunning)
                     {
                         CopyDbFiles(_localAgyDir, relay, false, ref copied, ref skipped);
+                    }
+                    if (Directory.Exists(_localProjectsDir))
+                    {
+                        SyncProjectsDirectory(_localProjectsDir, System.IO.Path.Combine(relay, "projects"), exportMirror, false, true, ref copied, ref skipped, ref deleted);
                     }
 
                     int convCount = CountConversations(relay);
@@ -2841,7 +3167,7 @@ namespace AntigravitySyncTool
                             <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"" Margin=""0,0,0,12"">
                                 <TextBlock Text=""Antigravity 对话记录中转工具"" FontSize=""19"" FontWeight=""Bold"" Foreground=""#0F172A"" VerticalAlignment=""Center""/>
                                 <Border Background=""#DBEAFE"" BorderBrush=""#BFDBFE"" BorderThickness=""1"" CornerRadius=""6"" Padding=""7,2"" Margin=""10,2,0,0"" VerticalAlignment=""Center"">
-                                    <TextBlock Text=""v1.3.2"" FontSize=""11.5"" FontWeight=""SemiBold"" Foreground=""#1D4ED8""/>
+                                    <TextBlock Text=""v1.4.0"" FontSize=""11.5"" FontWeight=""SemiBold"" Foreground=""#1D4ED8""/>
                                 </Border>
                             </StackPanel>
 
@@ -2920,7 +3246,7 @@ namespace AntigravitySyncTool
                                 </Grid>
 
                                 <Border Background=""#B8F1F5F9"" CornerRadius=""7"" Padding=""10,6"" Margin=""78,0,0,12"">
-                                    <TextBlock x:Name=""TxtLocalSummary"" Text=""对话文件：-    |    Brain 目录：-    |    索引 DB：-"" FontSize=""12"" Foreground=""#475569"" TextTrimming=""CharacterEllipsis""/>
+                                    <TextBlock x:Name=""TxtLocalSummary"" Text=""项目：-    |    对话：-    |    Brain 目录：-    |    索引 DB：-"" FontSize=""12"" Foreground=""#475569"" TextTrimming=""CharacterEllipsis""/>
                                 </Border>
 
                                 <Border Height=""1"" Background=""#B8CBD5E1"" Margin=""0,0,0,12""/>
